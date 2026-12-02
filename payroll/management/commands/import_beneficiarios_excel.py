@@ -21,7 +21,8 @@ completo de criação de dados:
 Agregado já importado do CSU 2026 (import_csu_2026):
     O Group com code = NIA tem json_ext.csu2026_agregado. O titular é procurado entre os membros
     (BI, depois nome) e não se criam pessoas: grava-se o NIB/PAN/subconta, o titular passa a
-    destinatário principal (PRIMARY) e seguem as Fases 2 e 3. INDEX diferente do CSU ou titular
+    destinatário principal (PRIMARY) e chefe do agregado (pedido DPSSF de 02/12/2026; o chefe
+    anterior fica como OTHER RELATIVE e entrega os dados do agregado) e seguem as Fases 2 e 3. INDEX diferente do CSU ou titular
     fora da composição do agregado → CONFLITO.
 
 --correcoes: CSV de correcções DPSSF; as linhas INDEX_LISTA corrigem o INDEX CSU2026 da lista.
@@ -70,7 +71,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import Q
 
-from payroll import csu2026
+from payroll import csu2026, csu2026_agregado
 from payroll.csu2026 import normalize_key, normalize_name
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ class Command(BaseCommand):
             'gi_created': 0,
             'benef_created': 0, 'benef_reactivated': 0,
             'bc_created': 0,
-            'titular_csu': 0, 'primary_changed': 0,
+            'titular_csu': 0, 'primary_changed': 0, 'head_changed': 0,
             'conflicts': [],
             'correcoes': [],
             'bi_repetido': [],
@@ -330,6 +331,9 @@ class Command(BaseCommand):
                         if self._ensure_primary_recipient(group=group, individual=individual,
                                                           username=username, dry_run=dry_run):
                             stats['primary_changed'] += 1
+                        if self._ensure_csu_head(group=group, individual=individual,
+                                                 username=username, dry_run=dry_run):
+                            stats['head_changed'] += 1
                         effective_nib = self._effective_nib(individual)
                         self.stdout.write(
                             f"  {'[DRY] ' if dry_run else ''}Linha {line_num}: {nome_chefe} "
@@ -464,6 +468,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Ligações grupo criadas    : {stats['gi_created']}")
         self.stdout.write(f"Titulares de agregado CSU : {stats['titular_csu']}")
         self.stdout.write(f"Destinatário principal mudado: {stats['primary_changed']}")
+        self.stdout.write(f"Chefe do agregado mudado  : {stats['head_changed']}")
         self.stdout.write(f"Correcções DPSSF aplicadas: {len(stats['correcoes'])}")
         self.stdout.write(f"BI repetido (sinalizado)  : {len(stats['bi_repetido'])}")
         if benefit_plan_id:
@@ -632,6 +637,8 @@ class Command(BaseCommand):
             json_ext['index_csu2026'] = index_csu
         if bi_str and not json_ext.get('bilhete_didentidade'):
             json_ext['bilhete_didentidade'] = bi_str
+        csu2026.apply_display_fields(json_ext, first_name=individual.first_name, last_name=individual.last_name,
+                                     district=csu2026.district_name(individual.location))
 
         csu_member = dict(json_ext.get('csu2026') or {})
         if dob and csu_member.get('dob_estimada'):
@@ -654,6 +661,22 @@ class Command(BaseCommand):
         if not dry_run:
             gi.recipient_type = GroupIndividual.RecipientType.PRIMARY
             gi.save(username=username)
+        return True
+
+    def _ensure_csu_head(self, *, group, individual, username, dry_run):
+        """O titular do PFV passa a chefe do agregado do CSU (pedido DPSSF de 02/12/2026)."""
+        from core.models import User
+        from individual.models import GroupIndividual
+
+        group_individuals = list(
+            GroupIndividual.objects.filter(group=group, is_deleted=False).select_related('individual'))
+        titular_gi = next((gi for gi in group_individuals if gi.individual_id == individual.id), None)
+        if titular_gi is None or titular_gi.role == GroupIndividual.Role.HEAD:
+            return False
+        if dry_run:
+            return True
+        csu2026_agregado.change_head(group_individuals, titular_gi, username=username)
+        csu2026_agregado.align_group(group, User.objects.get(username=username))
         return True
 
     def _resolve_existing(self, *, index_csu, agregado_id, bi_str, claimed_ids=()):

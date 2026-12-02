@@ -8,6 +8,13 @@ Integra no Ké-Nón os agregados e os membros do CSU 2026 (exportação XLSX do 
     Individual       um por membro; json_ext['csu2026'] com as respostas do membro
     GroupIndividual  papel a partir do parentesco (F1) e do sexo
 
+Chefe do agregado (pedido DPSSF de 02/12/2026):
+    - agregado do PFV (GroupBeneficiary activo): o titular da lista (PRIMARY) é o chefe;
+    - restantes: a pessoa indicada em mm1; o parentesco F1 só decide quando mm1 está vazio;
+    - o chefe do CSU que deixa de ser chefe fica como OTHER RELATIVE.
+Cada membro recebe as chaves que os ecrãs lêem (nome, vulgo, num_doc_id = BI, distrito) e o
+chefe recebe o PMT (--pmt; sem --pmt mantém-se o PMT que já estava gravado).
+
 Os dados do agregado (localização, habitação, bens, emigrantes...) ficam no json_ext do chefe
 em 'csu2026_agregado'. O módulo individual copia o json_ext do chefe para o do Group sempre que
 um membro é gravado (GroupAndGroupIndividualAlignmentService.update_json_ext_for_group), por isso
@@ -42,7 +49,7 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from payroll import csu2026
+from payroll import csu2026, csu2026_agregado
 from payroll.csu2026 import normalize_key, normalize_name
 
 logger = logging.getLogger(__name__)
@@ -78,6 +85,10 @@ class Command(BaseCommand):
                             help='Processar no máximo N agregados')
         parser.add_argument('--relatorio', type=str, default=None,
                             help='Exportar conflitos, sinalizações e exclusões para este CSV')
+        parser.add_argument('--pmt', type=str, default=None,
+                            help='Ficheiro "CSU_2026 original" (XLSX) com _index e pmt26')
+        parser.add_argument('--benefit-plan-id', type=str, default=None,
+                            help='BenefitPlan do PFV (titular = chefe); sem ele, qualquer GroupBeneficiary activo')
 
     # ────────────────────────────────────────────────────────
     # Execução
@@ -100,6 +111,7 @@ class Command(BaseCommand):
             corrections = csu2026.load_corrections(options['correcoes']) if options['correcoes'] else []
             self.stdout.write(f"[csu] A ler {excel_path} ...")
             csu_file = csu2026.read_csu_file(excel_path, corrections)
+            pmt = csu2026.read_pmt_file(options['pmt']) if options['pmt'] else None
         except csu2026.CsuFileError as exc:
             raise CommandError(str(exc))
 
@@ -132,6 +144,8 @@ class Command(BaseCommand):
             final_nias={h.nia for h in csu_file.households.values()},
             bi_counts=Counter(m.bi for h in csu_file.households.values() for m in h.members if m.bi),
             existing_bis=self._existing_bis(),
+            titular_ids=csu2026_agregado.pfv_titular_ids(options['benefit_plan_id']),
+            pmt=pmt,
         )
 
         for position, household in enumerate(households, start=1):
@@ -204,6 +218,16 @@ class Command(BaseCommand):
 
         matches = self._match_members(household, existing)
 
+        # Agregado do PFV: o titular da lista é o chefe (prevalece sobre mm1 e F1)
+        head_source = 'mm1' if household.head_from_head_name else None
+        for member in household.members:
+            individual = matches.get(member.key)
+            if individual is not None and individual.id in context.titular_ids:
+                if not member.is_head:
+                    csu2026.set_head(household, member)
+                    head_source = 'titular PFV'
+                break
+
         heads = [gi for gi in existing if gi.role == GroupIndividual.Role.HEAD]
         matched_ids = {ind.id for ind in matches.values() if ind is not None}
         for head_gi in heads:
@@ -218,7 +242,8 @@ class Command(BaseCommand):
         # O chefe no Ké-Nón corresponde a outro membro do CSU: o chefe passa a ser o do CSU
         csu_head = matches.get(household.head.key)
         head_changed = bool(heads) and (csu_head is None or csu_head.id != heads[0].individual_id)
-        return _Plan(group=group, existing=existing, matches=matches, head_changed=head_changed)
+        return _Plan(group=group, existing=existing, matches=matches, head_changed=head_changed,
+                     head_source=head_source)
 
     def _match_members(self, household, existing):
         """member.key → Individual existente no agregado (ou None)."""
@@ -272,7 +297,6 @@ class Command(BaseCommand):
 
     def _write_household(self, household, plan, context, report):
         from individual.models import Group, GroupIndividual
-        from individual.services import GroupAndGroupIndividualAlignmentService
 
         user = context.user
         location = context.locations.get(normalize_key(household.district))
@@ -302,14 +326,28 @@ class Command(BaseCommand):
                     gi.role = member.role
                     gi.save(user=user)
             report.flag(household, 'chefe alterado',
-                        'o chefe no Ké-Nón era outro membro do agregado; passa a ser o chefe do CSU')
+                        f"o chefe no Ké-Nón era outro membro do agregado; passa a ser {household.head.full_name}")
+        if plan.head_source:
+            report.flag(household, f"chefe ({plan.head_source})",
+                        f"{household.head.full_name} é o chefe em vez de quem o F1 indica como CHEFE")
+        if household.head_name_unmatched:
+            report.flag(household, 'mm1 sem correspondência',
+                        f"mm1 '{household.head_name}' não corresponde a um só membro; fica o chefe do F1")
+
+        if context.pmt is not None:
+            pmt = context.pmt.get(household.index)
+        else:
+            pmt = next((ind.json_ext[csu2026.PMT_KEY] for ind in plan.matches.values()
+                        if ind is not None and csu2026.PMT_KEY in (ind.json_ext or {})), None)
+        if pmt is None:
+            report.flag(household, 'sem PMT', '', count_only=True)
 
         has_primary = any(gi.recipient_type == GroupIndividual.RecipientType.PRIMARY for gi in plan.existing)
 
         for member in household.members:
             individual = plan.matches.get(member.key)
             created = individual is None
-            individual = self._save_individual(household, member, individual, location, context, report)
+            individual = self._save_individual(household, member, individual, location, context, report, pmt)
             report.member(created, individual._csu_changed)
 
             gi = gi_by_individual.get(individual.id)
@@ -329,10 +367,9 @@ class Command(BaseCommand):
         report.kenon_only(len(kept))
 
         # Alinhar head/members/primary e copiar o json_ext do chefe (com csu2026_agregado) para o Group
-        group = Group.objects.get(id=group.id)
-        GroupAndGroupIndividualAlignmentService(user).update_json_ext_for_group(group)
+        csu2026_agregado.align_group(group, user)
 
-    def _save_individual(self, household, member, individual, location, context, report):
+    def _save_individual(self, household, member, individual, location, context, report, pmt=None):
         from individual.models import Individual
 
         user = context.user
@@ -368,6 +405,10 @@ class Command(BaseCommand):
             json_ext['csu2026_agregado'] = household.data
         else:
             json_ext.pop('csu2026_agregado', None)
+        if member.is_head and pmt is not None:
+            json_ext[csu2026.PMT_KEY] = pmt
+        else:
+            json_ext.pop(csu2026.PMT_KEY, None)
         json_ext['csu2026'] = {
             'member_key': member.key,
             'index': household.index,
@@ -376,6 +417,8 @@ class Command(BaseCommand):
             'dob_estimada': dob_estimated,
             'respostas': member.answers,
         }
+        csu2026.apply_display_fields(json_ext, first_name=member.first_name, last_name=member.last_name,
+                                     district=csu2026.district_name(location))
         individual.json_ext = json_ext
 
         individual._csu_changed = created or individual.is_dirty(check_relationship=True)
@@ -471,8 +514,10 @@ class Command(BaseCommand):
 
 
 class _Context:
-    def __init__(self, *, user, locations, final_nias, bi_counts, existing_bis):
+    def __init__(self, *, user, locations, final_nias, bi_counts, existing_bis, titular_ids=(), pmt=None):
         self.user = user
+        self.titular_ids = set(titular_ids)
+        self.pmt = pmt
         self.existing_bis = existing_bis
         self.locations = locations
         self.final_nias = final_nias
@@ -480,8 +525,9 @@ class _Context:
 
 
 class _Plan:
-    def __init__(self, *, group, existing, matches, head_changed):
+    def __init__(self, *, group, existing, matches, head_changed, head_source=None):
         self.group = group
+        self.head_source = head_source
         self.existing = existing
         self.matches = matches
         self.head_changed = head_changed

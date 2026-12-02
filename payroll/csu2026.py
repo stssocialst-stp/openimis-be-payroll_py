@@ -28,6 +28,26 @@ SHEET_EMIGRANTS = 'group_th5sq22'
 
 COL_NIA = 'NIA_AGREGADO_VALIDADO'
 COL_NIA_ORIGINAL = 'NIA_ORIGINAL_CSU'
+# Nome do chefe calculado no formulário; prevalece sobre o parentesco F1 (pedido DPSSF de 02/12/2026)
+COL_HEAD_NAME = 'mm1'
+# Ficheiro do PMT ("CSU_2026 original"): _index do agregado e valor do PMT
+COL_PMT_INDEX = '_index'
+COL_PMT = 'pmt26'
+
+HEAD_ROLE = 'HEAD'
+# Chefe do CSU que deixa de ser chefe: o parentesco F1 foi declarado em relação a ele, por isso
+# não se sabe a relação com o novo chefe
+FORMER_HEAD_ROLE = 'OTHER RELATIVE'
+
+# Chaves do json_ext lidas pelos ecrãs do Ké-Nón (individual/constants.py e lista de agregados)
+DISPLAY_NAME = 'nome'
+DISPLAY_NICKNAME = 'vulgo'
+DISPLAY_ID_NUMBER = 'num_doc_id'
+DISPLAY_DISTRICT = 'distrito'
+PMT_KEY = 'PMT'
+NICKNAME_ANSWER = 'E2'
+# Precisão do PMT no ficheiro (float de 32 bits)
+PMT_DECIMALS = 6
 
 # Código da pergunta no início do cabeçalho: "F10-b): Nome da escola", "C1: Tipo", "E7-a): ..."
 QUESTION_CODE = re.compile(r'^([A-Z]\d+(?:-[a-z])?)\)?\s*:?\s*\)?')
@@ -159,6 +179,55 @@ def role_for(relation, sex):
     return 'OTHER RELATIVE'
 
 
+def display_name(first_name, last_name):
+    """Nome completo para os ecrãs, sem o apelido provisório '-'."""
+    last_name = '' if (last_name or '').strip() == MISSING_LAST_NAME else (last_name or '').strip()
+    return f"{(first_name or '').strip()} {last_name}".strip()
+
+
+def district_name(location):
+    """Nome do distrito (Location tipo 'D') da localização, subindo pelos pais se for preciso."""
+    while location is not None and location.type != 'D':
+        location = location.parent
+    return location.name if location is not None else None
+
+
+def apply_display_fields(json_ext, *, first_name, last_name, district=None):
+    """
+    Grava no json_ext as chaves que os ecrãs do Ké-Nón lêem (nome, vulgo, identidade, distrito).
+    Só se escreve o que existe: o vulgo vem da resposta E2 do CSU e a identidade é o número do BI.
+    """
+    json_ext[DISPLAY_NAME] = display_name(first_name, last_name)
+    answers = (json_ext.get('csu2026') or {}).get('respostas') or {}
+    nickname = as_text(answers.get(NICKNAME_ANSWER))
+    if nickname:
+        json_ext[DISPLAY_NICKNAME] = nickname
+    bi = as_text(json_ext.get('bilhete_didentidade'))
+    if bi:
+        json_ext[DISPLAY_ID_NUMBER] = bi
+    if district:
+        json_ext[DISPLAY_DISTRICT] = district
+    return json_ext
+
+
+def pmt_value(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        return round(float(value), PMT_DECIMALS)
+    except (TypeError, ValueError):
+        raise CsuFileError(f"Valor de PMT inválido: {value!r}")
+
+
+def set_head(household, member):
+    """O membro passa a chefe; o chefe anterior fica com FORMER_HEAD_ROLE."""
+    for other in household.members:
+        if other.is_head and other is not member:
+            other.role = FORMER_HEAD_ROLE
+    member.role = HEAD_ROLE
+    household.members.sort(key=lambda m: (not m.is_head, int(m.pos) if m.pos.isdigit() else 0))
+
+
 def sex_code(value):
     key = normalize_name(value)
     if key in ('M', '1. MASCULINO', 'MASCULINO'):
@@ -217,6 +286,9 @@ class Household:
     members: list = field(default_factory=list)
     corrections: list = field(default_factory=list)
     respondent_name: str = ''
+    head_name: str = ''             # mm1
+    head_name_unmatched: bool = False
+    head_from_head_name: bool = False   # o chefe veio do mm1 e não do parentesco F1
 
     @property
     def head(self):
@@ -306,6 +378,9 @@ class _Sheet:
         except ValueError:
             raise CsuFileError(f"Coluna '{name}' não encontrada")
 
+    def optional_index_of(self, name):
+        return self.headers.index(name) if name in self.headers else None
+
     def index_by_prefix(self, prefix):
         for i, header in enumerate(self.headers):
             if header.startswith(prefix):
@@ -357,6 +432,7 @@ def read_csu_file(path, corrections=()):
 
     data_by_member, orphans = _read_member_data(member_data, members)
     _read_members(members, households, data_by_member)
+    _apply_head_names(households)
     _read_emigrants(emigrants, households)
 
     for correction in corrections:
@@ -381,6 +457,7 @@ def _read_households(sheet):
     c_respondent = sheet.index_by_prefix('T4:')
     c_final_respondent = sheet.index_of('nome_inquirido_final')
     c_district = sheet.index_of('Selecione o Distrito do agregado')
+    c_head_name = sheet.optional_index_of(COL_HEAD_NAME)
     c_locality = sheet.index_of('Selecione a Localidade do agregado')
     c_consent = sheet.index_by_prefix('Autorizo a DPSSF')
     c_gps = {
@@ -406,6 +483,7 @@ def _read_households(sheet):
             present=as_text(row[c_presence]).startswith(PRESENT),
             district=as_text(row[c_district]),
             respondent_name=as_text(row[c_final_respondent]) or as_text(row[c_respondent]),
+            head_name=as_text(row[c_head_name]) if c_head_name is not None else '',
             data={
                 'index': index,
                 'uuid': as_text(row[c_uuid]),
@@ -531,6 +609,24 @@ def _read_members(sheet, households, data_by_member):
         household.members.sort(key=lambda m: (not m.is_head, int(m.pos) if m.pos.isdigit() else 0))
 
 
+def _apply_head_names(households):
+    """
+    O chefe é a pessoa indicada em mm1 (pedido DPSSF de 02/12/2026); o parentesco F1 só decide
+    quando mm1 está vazio. mm1 sem correspondência única entre os membros → fica o F1 e o agregado
+    é sinalizado.
+    """
+    for household in households.values():
+        wanted = normalize_name(household.head_name)
+        if not wanted:
+            continue
+        named = [m for m in household.members if normalize_name(m.full_name) == wanted]
+        if len(named) != 1:
+            household.head_name_unmatched = True
+        elif not named[0].is_head:
+            set_head(household, named[0])
+            household.head_from_head_name = True
+
+
 def _read_emigrants(sheet, households):
     c_parent = sheet.index_of('_parent_index')
     answer_columns = sheet.answer_columns()
@@ -587,3 +683,43 @@ def exclusion_reason(household):
     if household.head is None:
         return 'sem chefe identificado'
     return None
+
+
+# ────────────────────────────────────────────────────────────
+# Leituras parciais (comando de correcção)
+# ────────────────────────────────────────────────────────────
+
+def read_head_names(path):
+    """_index → mm1 da folha dos agregados do CSU."""
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = _Sheet(workbook, SHEET_HOUSEHOLDS)
+    finally:
+        workbook.close()
+    c_index, c_head_name = sheet.index_of('_index'), sheet.index_of(COL_HEAD_NAME)
+    return {as_text(row[c_index]): as_text(row[c_head_name]) for row in sheet.rows if as_text(row[c_index])}
+
+
+def read_pmt_file(path):
+    """
+    _index → PMT do ficheiro "CSU_2026 original" (uma linha por membro, o PMT repete-se).
+    Agregado sem valor não entra no dicionário (o ecrã mostra 'undefined', pedido DPSSF).
+    """
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = _Sheet(workbook, workbook.sheetnames[0])
+    finally:
+        workbook.close()
+    c_index, c_pmt = sheet.index_of(COL_PMT_INDEX), sheet.index_of(COL_PMT)
+    values = {}
+    for row in sheet.rows:
+        index, value = as_text(row[c_index]), pmt_value(row[c_pmt])
+        if not index or value is None:
+            continue
+        if values.setdefault(index, value) != value:
+            raise CsuFileError(f"PMT diferente para o mesmo _index {index}: {values[index]} e {value}")
+    return values
