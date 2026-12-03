@@ -7,6 +7,8 @@ Corrige os agregados do CSU 2026 já importados, sem reimportar (pedido DPSSF de
               restantes: a pessoa indicada em mm1 no CSU (--csu). O chefe anterior fica como
               OTHER RELATIVE e entrega os dados do agregado (csu2026_agregado, PMT) ao novo chefe.
               mm1 vazio ou sem correspondência única → o chefe não muda e o agregado é sinalizado.
+    Local     agregado do CSU sem localização de distrito recebe o distrito do CSU
+              (csu2026_agregado.distrito), como na importação; os membros sem localização também.
     Ecrãs     cada membro recebe nome, vulgo (E2 do CSU), num_doc_id (BI) e distrito
               (distrito da localização do agregado).
     PMT       o chefe recebe o PMT do ficheiro "CSU_2026 original" (--pmt, colunas _index e
@@ -70,6 +72,7 @@ class Command(BaseCommand):
         except csu2026.CsuFileError as exc:
             raise CommandError(str(exc))
         titular_ids = csu2026_agregado.pfv_titular_ids(options['benefit_plan_id'])
+        locations = csu2026.build_district_cache()
 
         groups = Group.objects.filter(is_deleted=False).select_related('location').order_by('code')
         if options['index']:
@@ -82,13 +85,15 @@ class Command(BaseCommand):
         self.stdout.write(f"[correcção] mm1        : {'sim' if head_names is not None else 'NÃO (--csu em falta)'}")
         self.stdout.write(f"[correcção] PMT        : {len(pmt) if pmt is not None else 'NÃO (--pmt em falta)'}")
         self.stdout.write(f"[correcção] titulares PFV: {len(titular_ids)}")
+        self.stdout.write(f"[correcção] distritos  : {len(locations)} de {len(csu2026.DISTRICT_ALIASES)} "
+                          f"encontrados no sistema")
 
         report = _Report()
         for position, group in enumerate(groups.iterator(), start=1):
             rows, counts = [], Counter()
             try:
                 with transaction.atomic():
-                    self._fix_group(group, user, head_names, pmt, titular_ids, rows, counts)
+                    self._fix_group(group, user, head_names, pmt, titular_ids, locations, rows, counts)
                     if dry_run:
                         raise _DryRunRollback()
             except _DryRunRollback:
@@ -106,7 +111,7 @@ class Command(BaseCommand):
             report.export(options['relatorio'])
             self.stdout.write(f"[correcção] Relatório exportado para {options['relatorio']}")
 
-    def _fix_group(self, group, user, head_names, pmt, titular_ids, rows, counts):
+    def _fix_group(self, group, user, head_names, pmt, titular_ids, locations, rows, counts):
         from individual.models import GroupIndividual
 
         csu_data = (group.json_ext or {}).get('csu2026_agregado')
@@ -134,10 +139,20 @@ class Command(BaseCommand):
                 f"{csu2026.display_name(new.first_name, new.last_name)}")
             current = wanted
 
-        # 2. Campos dos ecrãs e PMT
+        # 2. Localização: agregado do CSU sem distrito recebe o distrito do CSU, como na importação
         district = csu2026.district_name(group.location)
+        if district is None and csu_data:
+            found = locations.get(csu2026.normalize_key(csu_data.get('distrito')))
+            if found is not None:
+                group.location = found
+                group.save(user=user)
+                district = csu2026.district_name(found)
+                row('localização atribuída', f"{csu_data.get('distrito')} → {found.name}")
+                changed = True
         if district is None:
             row('sem distrito', 'agregado sem localização de distrito')
+
+        # 3. Campos dos ecrãs e PMT
         with_pmt = pmt is not None and bool(csu_data)
         value = pmt.get(index) if with_pmt else None
         if with_pmt and value is None:
@@ -152,8 +167,11 @@ class Command(BaseCommand):
                     json_ext[csu2026.PMT_KEY] = value
                 else:
                     json_ext.pop(csu2026.PMT_KEY, None)
-            if json_ext != (individual.json_ext or {}):
+            moved = individual.location_id is None and group.location_id is not None
+            if json_ext != (individual.json_ext or {}) or moved:
                 individual.json_ext = json_ext
+                if moved:
+                    individual.location = group.location
                 individual.save(user=user)
                 counts['membros actualizados'] += 1
                 changed = True
@@ -199,7 +217,7 @@ class _Report:
             out.write(f"{kind:<36}: {count}")
         if dry_run:
             out.write(style.WARNING("MODO DRY-RUN — nenhuma alteração foi guardada"))
-        listed = [r for r in self.rows if r[0] not in ('membros actualizados',)]
+        listed = [r for r in self.rows if r[0] not in ('membros actualizados', 'localização atribuída')]
         for kind, code, index, detail in listed:
             painter = style.ERROR if kind == 'ERRO' else style.WARNING
             out.write(painter(f"  {kind}: NIA {code} (INDEX {index}) — {detail}"))

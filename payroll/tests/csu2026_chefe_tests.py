@@ -205,3 +205,19 @@ class CorrigirAgregadosCsu2026Test(TestCase):
         output = self._run()
         self.assertNotIn('chefe alterado', output)
         self.assertNotIn('membros actualizados', output)
+
+    def test_agregado_sem_localizacao_recebe_o_distrito_do_csu(self):
+        from individual.models import Group, Individual
+        from location.models import Location
+
+        district = Location.objects.create(code='TSMZ', name='MÉ-ZÓCHI', type='D', parent=self.district.parent,
+                                           audit_user_id=-1)
+        Group.objects.filter(id=self.group_mm1.id).update(
+            location=None, json_ext={'csu2026_agregado': {'index': '501', 'distrito': 'Mé-Zóchi'}})
+
+        output = self._run()
+
+        self.assertEqual(Group.objects.get(id=self.group_mm1.id).location_id, district.id)
+        rui = Individual.objects.get(id=self.rui.id)
+        self.assertEqual((rui.location_id, rui.json_ext['distrito']), (district.id, 'MÉ-ZÓCHI'))
+        self.assertIn('localização atribuída', output)
