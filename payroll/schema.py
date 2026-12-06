@@ -34,6 +34,7 @@ class Query(graphene.ObjectType):
         client_mutation_id=graphene.String(),
         parent_location=graphene.String(),
         parent_location_level=graphene.Int(),
+        search=graphene.String(),
     )
     payroll = OrderedDjangoFilterConnectionField(
         PayrollGQLType,
@@ -41,6 +42,7 @@ class Query(graphene.ObjectType):
         dateValidFrom__Gte=graphene.DateTime(),
         dateValidTo__Lte=graphene.DateTime(),
         client_mutation_id=graphene.String(),
+        search=graphene.String(),
     )
 
     bill_by_payroll = OrderedDjangoFilterConnectionField(
@@ -59,6 +61,7 @@ class Query(graphene.ObjectType):
         dateValidFrom__Gte=graphene.DateTime(),
         dateValidTo__Lte=graphene.DateTime(),
         client_mutation_id=graphene.String(),
+        search=graphene.String(),
     )
 
     payment_methods = graphene.Field(
@@ -183,12 +186,25 @@ class Query(graphene.ObjectType):
         if parent_location:
             filters += [get_ancestor_location_filter(parent_location)]
 
+        term = (kwargs.get("search") or "").strip()[:100]
+        if term:
+            filters.append(Q(name__icontains=term))
+
         query = PaymentPoint.objects.filter(*filters)
         return gql_optimizer.query(query, info)
 
     def resolve_payroll(self, info, **kwargs):
         Query._check_permissions(info.context.user, PayrollConfig.gql_payroll_search_perms)
         filters = append_validity_filter(**kwargs)
+
+        term = (kwargs.get("search") or "").strip()[:100]
+        if term:
+            filters.append(
+                Q(name__icontains=term)
+                | Q(payment_plan__code__icontains=term)
+                | Q(payment_plan__name__icontains=term)
+                | Q(payment_cycle__code__icontains=term)
+            )
 
         client_mutation_id = kwargs.get("client_mutation_id")
         if client_mutation_id:
@@ -231,6 +247,16 @@ class Query(graphene.ObjectType):
     def resolve_benefit_consumption(self, info, **kwargs):
         Query._check_permissions(info.context.user, PayrollConfig.gql_payroll_search_perms)
         filters = append_validity_filter(**kwargs)
+
+        term = (kwargs.get("search") or "").strip()[:100]
+        if term:
+            filters.append(
+                Q(code__icontains=term)
+                | Q(receipt__icontains=term)
+                | Q(individual__first_name__icontains=term)
+                | Q(individual__last_name__icontains=term)
+                | Q(individual__nib__icontains=term)
+            )
 
         client_mutation_id = kwargs.get("client_mutation_id")
         if client_mutation_id:
