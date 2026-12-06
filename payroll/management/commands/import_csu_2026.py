@@ -417,6 +417,10 @@ class Command(BaseCommand):
             'dob_estimada': dob_estimated,
             'respostas': member.answers,
         }
+        if member.pending_relation:
+            json_ext[csu2026.PENDING_RELATION_KEY] = member.pending_relation
+        else:
+            json_ext.pop(csu2026.PENDING_RELATION_KEY, None)
         csu2026.apply_display_fields(json_ext, first_name=member.first_name, last_name=member.last_name,
                                      district=csu2026.district_name(location))
         individual.json_ext = json_ext

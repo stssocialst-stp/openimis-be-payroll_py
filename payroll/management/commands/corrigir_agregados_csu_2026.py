@@ -134,9 +134,13 @@ class Command(BaseCommand):
             previous = current.individual if current else None
             csu2026_agregado.change_head(gis, wanted, user=user)
             new = wanted.individual
+            pending = sum(1 for gi in gis if csu2026.PENDING_RELATION_KEY in (gi.individual.json_ext or {}))
+            counts['membros com parentesco por validar'] += pending
             row(f"chefe alterado ({source})",
                 f"{csu2026.display_name(previous.first_name, previous.last_name) if previous else '—'} → "
-                f"{csu2026.display_name(new.first_name, new.last_name)}")
+                f"{csu2026.display_name(new.first_name, new.last_name)}"
+                f"{f'; chefe anterior passa a {current.role}' if current else ''}"
+                f"; {pending} membro(s) com parentesco por validar")
             current = wanted
 
         # 2. Localização: agregado do CSU sem distrito recebe o distrito do CSU, como na importação
@@ -194,6 +198,11 @@ class Command(BaseCommand):
             return None, None
         named = [gi for gi in gis
                  if csu2026.person_name_key(gi.individual.first_name, gi.individual.last_name) == wanted]
+        if len(named) > 1:
+            # Homónimos: fica o que é chefe no F1 do CSU (validação DPSSF, INDEX 5871)
+            f1_heads = [gi for gi in named if csu2026.is_head_relation(csu2026_agregado.relation(gi))]
+            if len(f1_heads) == 1:
+                return f1_heads[0], 'mm1 (homónimo chefe no F1)'
         if len(named) != 1:
             row('mm1 sem correspondência',
                 f"'{head_names.get(index)}' corresponde a {len(named)} membros; o chefe não muda")

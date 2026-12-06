@@ -53,8 +53,9 @@ class Csu2026HeadNameTest(SimpleTestCase):
 
         first = households['1']
         self.assertEqual(first.head.full_name, 'Rui Lima')
+        # O novo chefe é filho da chefe do CSU → ela passa a mãe
         self.assertEqual([(m.full_name, m.role) for m in first.members],
-                         [('Rui Lima', 'HEAD'), ('Ana Lima', csu2026.FORMER_HEAD_ROLE)])
+                         [('Rui Lima', 'HEAD'), ('Ana Lima', 'MOTHER')])
         self.assertTrue(first.head_from_head_name)
 
         for index in ('2', '4'):  # mm1 = chefe do F1, ou vazio → F1
@@ -65,6 +66,57 @@ class Csu2026HeadNameTest(SimpleTestCase):
         third = households['3']
         self.assertEqual(third.head.full_name, 'Ana Lima')
         self.assertTrue(third.head_name_unmatched)
+
+
+def make_member(pos, name, relation, sex='F'):
+    return csu2026.Member(key=f'u:{pos}', pos=str(pos), full_name=name, first_name=name.split()[0],
+                          last_name=name.split()[-1], sex=sex, dob=None, dob_estimated=False, relation=relation,
+                          role=csu2026.role_for(relation, sex), bi='', document_type='', document_number='')
+
+
+def make_household(members, head_name=''):
+    return csu2026.Household(index='9', uuid='u', nia='AB9CD9', nia_original='', present=True, district='',
+                             data={}, members=members, head_name=head_name)
+
+
+class Csu2026ParentescoTest(SimpleTestCase):
+    """Validação DPSSF de 05/12/2026: parentesco depois da mudança de chefe."""
+
+    def setUp(self):
+        self.ana = make_member(1, 'Ana Lima', 'CHEFE do agregado famíliar')
+        self.rui = make_member(2, 'Rui Lima', 'CÔNJUGE OU PARCEIRO(A) do chefe do agregado famíliar', 'M')
+        self.eva = make_member(3, 'Eva Lima', 'FILHO(A) do chefe do agregado famíliar')
+        self.ze = make_member(4, 'Zé Costa', 'GENRO/NORA do chefe do agregado famíliar', 'M')
+        self.household = make_household([self.ana, self.rui, self.eva, self.ze])
+
+    def test_conjuge_passa_a_chefe(self):
+        csu2026.set_head(self.household, self.rui)
+        roles = {m.full_name: (m.role, m.pending_relation) for m in self.household.members}
+        self.assertEqual(roles['Rui Lima'], ('HEAD', None))
+        self.assertEqual(roles['Ana Lima'], ('SPOUSE', None))
+        # O parentesco da filha foi declarado em relação à Ana: fica, marcado para validação
+        self.assertEqual(roles['Eva Lima'], ('DAUGHTER', {
+            'parentesco_csu': 'FILHO(A) do chefe do agregado famíliar', 'em_relacao_a': 'Ana Lima'}))
+
+    def test_parentesco_sem_correspondencia_segura(self):
+        csu2026.set_head(self.household, self.ze)
+        self.assertEqual(self.ana.role, csu2026.FORMER_HEAD_ROLE)
+        self.assertEqual(self.ana.pending_relation['parentesco_csu'], 'CHEFE do agregado famíliar')
+        self.assertEqual(csu2026.former_head_role('FILHO(A) do chefe', ''), None)  # sexo desconhecido
+
+    def test_voltar_ao_chefe_do_csu_tira_as_marcas(self):
+        csu2026.set_head(self.household, self.eva)
+        self.assertEqual((self.ana.role, self.ana.pending_relation), ('MOTHER', None))
+        csu2026.set_head(self.household, self.ana)
+        self.assertEqual([(m.role, m.pending_relation) for m in self.household.members],
+                         [('HEAD', None), ('SPOUSE', None), ('DAUGHTER', None), ('OTHER RELATIVE', None)])
+
+    def test_homonimos_fica_o_chefe_do_f1(self):
+        twin = make_member(2, 'Ana Lima', 'IRMÃO(Ã) do chefe do agregado famíliar', 'M')
+        household = make_household([self.ana, twin], head_name='ANA LIMA')
+        csu2026._apply_head_names({'9': household})
+        self.assertIs(household.head, self.ana)
+        self.assertFalse(household.head_name_unmatched)
 
 
 class Csu2026DisplayFieldsTest(SimpleTestCase):
@@ -92,6 +144,14 @@ class Csu2026DisplayFieldsTest(SimpleTestCase):
             csu2026.read_pmt_file(path)
 
 
+RELATION_BY_ROLE = {
+    'HEAD': 'CHEFE do agregado famíliar',
+    'SON': 'FILHO(A) do chefe do agregado famíliar',
+    'DAUGHTER': 'FILHO(A) do chefe do agregado famíliar',
+    'BROTHER': 'IRMÃO(Ã) do chefe do agregado famíliar',
+}
+
+
 class CorrigirAgregadosCsu2026Test(TestCase):
 
     @classmethod
@@ -107,8 +167,9 @@ class CorrigirAgregadosCsu2026Test(TestCase):
                                           parent__parent=cls.district).first()
 
         # Agregado fora do PFV: o mm1 indica o filho
-        cls.group_mm1, (cls.ana, cls.rui) = cls._household('TS1AB1', '501', [
-            ('Ana', 'Lima', 'HEAD', 'Aninha', '111'), ('Rui', 'Lima', 'SON', 'Ruizinho', None)], location=village)
+        cls.group_mm1, (cls.ana, cls.rui, cls.zita) = cls._household('TS1AB1', '501', [
+            ('Ana', 'Lima', 'HEAD', 'Aninha', '111'), ('Rui', 'Lima', 'SON', 'Ruizinho', None),
+            ('Zita', 'Lima', 'DAUGHTER', 'Zizi', None)], location=village)
         # Agregado do PFV: a titular (PRIMARY) é a filha
         cls.group_pfv, (cls.eva, cls.rita) = cls._household('TS1AB2', '502', [
             ('Eva', 'Costa', 'HEAD', 'Evinha', None), ('Rita', 'Costa', 'DAUGHTER', 'Ritinha', '222')],
@@ -118,6 +179,9 @@ class CorrigirAgregadosCsu2026Test(TestCase):
         GroupBeneficiary(group=cls.group_pfv, benefit_plan=benefit_plan, status=BeneficiaryStatus.ACTIVE,
                          json_ext={}).save(username=cls.user.username)
         cls.benefit_plan = benefit_plan
+        # Homónimos (como o INDEX 5871): o mm1 corresponde a dois membros, um deles chefe no F1
+        cls.group_twins, _ = cls._household('TS1AB3', '503', [
+            ('Sílvia', 'Mendes', 'HEAD', None, None), ('Silvia', 'Mendes', 'BROTHER', None, None)])
 
     @classmethod
     def _household(cls, code, index, people, primary=0, location=None):
@@ -127,7 +191,9 @@ class CorrigirAgregadosCsu2026Test(TestCase):
         group.save(user=cls.user)
         individuals = []
         for position, (first, last, role, nickname, bi) in enumerate(people):
-            json_ext = {'csu2026': {'index': index, 'respostas': {'E2': nickname}}}
+            json_ext = {'csu2026': {'index': index, 'respostas': {'E2': nickname} if nickname else {},
+                                    'parentesco': RELATION_BY_ROLE[role]},
+                        'sexo': 'M' if role in ('SON', 'BROTHER') else 'F'}
             if bi:
                 json_ext['bilhete_didentidade'] = bi
             if role == 'HEAD':
@@ -146,7 +212,7 @@ class CorrigirAgregadosCsu2026Test(TestCase):
 
     def _files(self):
         csu = write_workbook(self, ((csu2026.SHEET_HOUSEHOLDS, ['_index', 'mm1'],
-                                     [('501', 'RUI LIMA'), ('502', 'Eva Costa')]),))
+                                     [('501', 'RUI LIMA'), ('502', 'Eva Costa'), ('503', 'SILVIA MENDES')]),))
         pmt = write_workbook(self, (('Sheet1', ['_index', 'pmt26'], [(501, 7.25), (999, 6.0)]),))
         return csu, pmt
 
@@ -167,18 +233,27 @@ class CorrigirAgregadosCsu2026Test(TestCase):
         output = self._run(dry_run=True)
         self.assertIn('chefe alterado (mm1)', output)
         self.assertIn('chefe alterado (titular PFV)', output)
-        self.assertEqual(self._roles(self.group_mm1), {'Ana': 'HEAD', 'Rui': 'SON'})
+        self.assertEqual(self._roles(self.group_mm1), {'Ana': 'HEAD', 'Rui': 'SON', 'Zita': 'DAUGHTER'})
         self.ana.refresh_from_db()
         self.assertNotIn('nome', self.ana.json_ext)
 
     def test_correccao(self):
         from individual.models import Group, Individual
 
-        self._run()
+        output = self._run()
+        self.assertNotIn('mm1 sem correspondência', output)
+        self.assertIn('chefe anterior passa a MOTHER', output)
 
         # mm1: o filho passa a chefe e recebe os dados do agregado e o PMT do ficheiro
-        self.assertEqual(self._roles(self.group_mm1), {'Ana': csu2026.FORMER_HEAD_ROLE, 'Rui': 'HEAD'})
+        # O novo chefe é filho da chefe do CSU → ela passa a MOTHER; a irmã fica com o parentesco do
+        # CSU (em relação à Ana), marcado para validação
+        self.assertEqual(self._roles(self.group_mm1), {'Ana': 'MOTHER', 'Rui': 'HEAD', 'Zita': 'DAUGHTER'})
         rui, ana = Individual.objects.get(id=self.rui.id), Individual.objects.get(id=self.ana.id)
+        zita = Individual.objects.get(first_name='Zita', last_name='Lima')
+        self.assertEqual(zita.json_ext[csu2026.PENDING_RELATION_KEY],
+                         {'parentesco_csu': RELATION_BY_ROLE['DAUGHTER'], 'em_relacao_a': 'Ana Lima'})
+        self.assertNotIn(csu2026.PENDING_RELATION_KEY, ana.json_ext)
+        self.assertNotIn(csu2026.PENDING_RELATION_KEY, rui.json_ext)
         self.assertEqual(rui.json_ext['csu2026_agregado'], {'index': '501'})
         self.assertEqual(rui.json_ext['PMT'], 7.25)
         self.assertNotIn('csu2026_agregado', ana.json_ext)
@@ -194,12 +269,15 @@ class CorrigirAgregadosCsu2026Test(TestCase):
         self.assertEqual(group.json_ext['head'], 'Rui Lima')
 
         # PFV: a titular passa a chefe (prevalece sobre o mm1); sem PMT no ficheiro → sem a chave
-        self.assertEqual(self._roles(self.group_pfv), {'Eva': csu2026.FORMER_HEAD_ROLE, 'Rita': 'HEAD'})
+        self.assertEqual(self._roles(self.group_pfv), {'Eva': 'MOTHER', 'Rita': 'HEAD'})
         rita = Individual.objects.get(id=self.rita.id)
         self.assertEqual(rita.json_ext['csu2026_agregado'], {'index': '502'})
         self.assertNotIn('PMT', rita.json_ext)
         self.assertNotIn('PMT', Group.objects.get(id=self.group_pfv.id).json_ext)
         self.assertEqual(rita.json_ext['num_doc_id'], '222')
+
+        # Homónimos: fica a chefe do F1, sem sinalização
+        self.assertEqual(self._roles(self.group_twins), {'Sílvia': 'HEAD', 'Silvia': 'BROTHER'})
 
         # Segunda passagem: nada a alterar
         output = self._run()

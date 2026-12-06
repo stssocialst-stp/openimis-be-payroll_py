@@ -35,9 +35,22 @@ COL_PMT_INDEX = '_index'
 COL_PMT = 'pmt26'
 
 HEAD_ROLE = 'HEAD'
-# Chefe do CSU que deixa de ser chefe: o parentesco F1 foi declarado em relação a ele, por isso
-# não se sabe a relação com o novo chefe
+# Chefe do CSU que deixa de ser chefe, quando o parentesco do novo chefe (F1, declarado em relação
+# a ele) não permite saber com segurança a relação entre os dois
 FORMER_HEAD_ROLE = 'OTHER RELATIVE'
+# Parentesco F1 do novo chefe → papel do chefe anterior em relação ao novo chefe (M, F)
+# (validação DPSSF de 05/12/2026: actualizar o parentesco sempre que seja seguro)
+FORMER_HEAD_ROLE_BY_RELATION = (
+    ('CONJUGE', ('SPOUSE', 'SPOUSE')),
+    ('FILHO', ('FATHER', 'MOTHER')),
+    ('NETO', ('GRANDFATHER', 'GRANDMOTHER')),
+    ('PAI/MAE', ('SON', 'DAUGHTER')),
+    ('IRMAO', ('BROTHER', 'SISTER')),
+    ('AVO', ('GRANDSON', 'GRANDDAUGHTER')),
+)
+# json_ext dos membros cujo papel continua a ser o parentesco do CSU, declarado em relação ao chefe
+# do CSU e não ao chefe actual: fica identificado para validação posterior
+PENDING_RELATION_KEY = 'parentesco_por_validar'
 
 # Chaves do json_ext lidas pelos ecrãs do Ké-Nón (individual/constants.py e lista de agregados)
 DISPLAY_NAME = 'nome'
@@ -219,11 +232,51 @@ def pmt_value(value):
         raise CsuFileError(f"Valor de PMT inválido: {value!r}")
 
 
+def is_head_relation(relation):
+    return normalize_name(relation).startswith('CHEFE')
+
+
+def former_head_role(new_head_relation, former_head_sex):
+    """
+    Papel do chefe do CSU em relação ao novo chefe, a partir do parentesco F1 do novo chefe.
+    None quando não é seguro (outro parente, enteado, genro, sem parentesco, sexo desconhecido...).
+    """
+    key = normalize_name(new_head_relation)
+    for prefix, (male_role, female_role) in FORMER_HEAD_ROLE_BY_RELATION:
+        if key.startswith(prefix):
+            if male_role == female_role:
+                return male_role
+            return {'M': male_role, 'F': female_role}.get(former_head_sex)
+    return None
+
+
+def pending_relation(relation, reference_name):
+    """Marca do parentesco do CSU que ficou por validar (declarado em relação a reference_name)."""
+    return {'parentesco_csu': relation or '', 'em_relacao_a': reference_name or ''}
+
+
 def set_head(household, member):
-    """O membro passa a chefe; o chefe anterior fica com FORMER_HEAD_ROLE."""
+    """
+    O membro passa a chefe. O chefe do CSU (F1) recebe o papel em relação ao novo chefe quando é
+    seguro; nos outros casos, e nos restantes membros, fica o parentesco do CSU, marcado para
+    validação posterior (pending_relation).
+    """
+    reference = next((m for m in household.members if is_head_relation(m.relation)), None)
     for other in household.members:
-        if other.is_head and other is not member:
-            other.role = FORMER_HEAD_ROLE
+        other.pending_relation = None
+        if other is member:
+            continue
+        if other is reference:
+            other.role = former_head_role(member.relation, other.sex) or FORMER_HEAD_ROLE
+            if other.role == FORMER_HEAD_ROLE:
+                other.pending_relation = pending_relation(other.relation, other.full_name)
+        else:
+            role = role_for(other.relation, other.sex)
+            # Outro membro também marcado como chefe no F1 não pode ficar HEAD
+            other.role = FORMER_HEAD_ROLE if role == HEAD_ROLE else role
+            if member is not reference:
+                other.pending_relation = pending_relation(
+                    other.relation, reference.full_name if reference else '')
     member.role = HEAD_ROLE
     household.members.sort(key=lambda m: (not m.is_head, int(m.pos) if m.pos.isdigit() else 0))
 
@@ -268,6 +321,7 @@ class Member:
     document_type: str
     document_number: str
     answers: dict = field(default_factory=dict)
+    pending_relation: dict = None   # parentesco do CSU por validar (o chefe não é o do F1)
 
     @property
     def is_head(self):
@@ -620,6 +674,9 @@ def _apply_head_names(households):
         if not wanted:
             continue
         named = [m for m in household.members if normalize_name(m.full_name) == wanted]
+        if len(named) > 1 and any(m.is_head for m in named):
+            # Homónimos e um deles já é o chefe do F1: fica o F1 (validação DPSSF, INDEX 5871)
+            continue
         if len(named) != 1:
             household.head_name_unmatched = True
         elif not named[0].is_head:
