@@ -123,3 +123,56 @@ def align_group(group, user):
     if stored != group.json_ext:
         group.save(update_fields=['json_ext'], user=user)
     return group
+
+
+# Óbito de um membro (pedido DPSSF de 10/12/2026): registar_obito e a correcção OBITO da lista
+DEATH_KEY = 'obito'
+
+
+class MemberNotFound(Exception):
+    pass
+
+
+def active_members(group):
+    from individual.models import GroupIndividual
+
+    return [gi for gi in GroupIndividual.objects.filter(group=group, is_deleted=False).select_related('individual')
+            if not gi.individual.is_deleted]
+
+
+def find_member(group_individuals, *, bi=None, name=None):
+    """O único membro activo com este BI ou, sem BI, com este nome; senão MemberNotFound."""
+    if bi:
+        found = [gi for gi in group_individuals
+                 if csu2026.as_text((gi.individual.json_ext or {}).get('bilhete_didentidade')) == bi]
+        label = f"BI {bi}"
+    else:
+        wanted = csu2026.normalize_name(name)
+        found = [gi for gi in group_individuals
+                 if csu2026.person_name_key(gi.individual.first_name, gi.individual.last_name) == wanted]
+        label = f"nome '{name}'"
+    if len(found) != 1:
+        raise MemberNotFound(f"{label}: {len(found)} membro(s) activo(s) do agregado correspondem")
+    return found[0]
+
+
+def register_death(group, member_gi, *, death_date, reference, user):
+    """
+    Grava json_ext.obito no Individual e elimina de forma lógica a ligação ao agregado: a pessoa deixa
+    de ser membro activo, mas o Individual, o histórico e os pagamentos anteriores mantêm-se.
+    O chefe não pode ser registado (muda-se primeiro o chefe).
+    """
+    from datetime import date
+
+    individual = member_gi.individual
+    json_ext = dict(individual.json_ext or {})
+    json_ext[DEATH_KEY] = {
+        'data': death_date.isoformat() if death_date else None,
+        'referencia': reference,
+        'registado_em': date.today().isoformat(),
+        'agregado': group.code,
+    }
+    individual.json_ext = json_ext
+    individual.save(user=user)
+    member_gi.delete(user=user)
+    align_group(group, user)

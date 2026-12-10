@@ -51,6 +51,19 @@ def _require_staff(request):
     return None
 
 
+def _require_import_right(request):
+    """Carregar a lista: is_staff ou o direito «Carregar lista de pagamento» (208001), para a DPSSF."""
+    from payroll.apps import PayrollConfig
+
+    user = request.user
+    if user and (user.is_staff or user.has_perms(PayrollConfig.gql_beneficiarios_import_perms)):
+        return None
+    return Response(
+        {'status': 'error', 'message': 'Sem o direito «Carregar lista de pagamento» (208001)'},
+        status=status.HTTP_403_FORBIDDEN,
+    )
+
+
 def _create_mutation_log(label, details=None):
     """Cria MutationLog com status PENDING e devolve o registo."""
     from core.models import MutationLog
@@ -192,6 +205,13 @@ def beneficiarios_importar(request):
       benefit_plan_id   — UUID do BenefitPlan (opcional)
       payroll_id        — UUID do Payroll (opcional)
       benefit_type      — tipo de benefício (default: CASH)
+      correcoes         — CSV de correcções DPSSF (opcional): NIA, INDEX_LISTA, NOME, OBITO, SAIDA
+      suspender_ausentes — true/false: os agregados activos no programa que não constam da lista saem
+                          (exige benefit_plan_id)
+      suspensos_esperados — número de agregados que saem, visto na simulação; se for outro, nada é gravado
+
+    Fluxo: simular (dry_run=true), ler o relatório e carregar com o mesmo ficheiro e suspensos_esperados.
+    Acesso: is_staff ou o direito 208001.
 
     Resposta imediata:
       { "clientMutationId": "...", "status": "pending" }
@@ -199,7 +219,7 @@ def beneficiarios_importar(request):
     Após conclusão (poll em mutationLogs):
       jsonExt.output — log do comando com estatísticas
     """
-    deny = _require_staff(request)
+    deny = _require_import_right(request)
     if deny:
         return deny
 
@@ -216,6 +236,30 @@ def beneficiarios_importar(request):
     benefit_plan_id = request.data.get('benefit_plan_id') or None
     payroll_id = request.data.get('payroll_id') or None
     benefit_type = request.data.get('benefit_type', 'CASH')
+    suspender_ausentes = str(request.data.get('suspender_ausentes', 'false')).lower() in ('true', '1', 'yes')
+    suspensos_esperados = request.data.get('suspensos_esperados')
+    if suspensos_esperados in (None, ''):
+        suspensos_esperados = None
+    else:
+        try:
+            suspensos_esperados = int(suspensos_esperados)
+        except (TypeError, ValueError):
+            return Response(
+                {'status': 'error', 'message': "'suspensos_esperados' tem de ser um número inteiro"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    if suspender_ausentes and not benefit_plan_id:
+        return Response(
+            {'status': 'error', 'message': "'suspender_ausentes' exige 'benefit_plan_id'"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if suspensos_esperados is not None and not suspender_ausentes:
+        return Response(
+            {'status': 'error', 'message': "'suspensos_esperados' exige 'suspender_ausentes'"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    corrections_file = request.FILES.get('correcoes')
+    correcoes_b64 = base64.b64encode(corrections_file.read()).decode('ascii') if corrections_file else None
 
     # O conteúdo segue na mensagem do task: o worker corre noutro container e não vê o /tmp da API
     suffix = os.path.splitext(excel_file.name)[-1] or '.xlsx'
@@ -226,6 +270,8 @@ def beneficiarios_importar(request):
     importar_beneficiarios_task.delay(
         log.client_mutation_id, excel_b64, username,
         dry_run, sheet, benefit_plan_id, payroll_id, benefit_type, suffix,
+        correcoes_b64=correcoes_b64, suspender_ausentes=suspender_ausentes,
+        suspensos_esperados=suspensos_esperados,
     )
 
     return Response({

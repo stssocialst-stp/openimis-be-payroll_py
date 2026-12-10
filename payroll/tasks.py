@@ -125,11 +125,15 @@ def sincronizar_beneficiarios_task(client_mutation_id, benefit_plan_code, userna
 
 @shared_task
 def importar_beneficiarios_task(client_mutation_id, excel_b64, username,
-                                 dry_run, sheet, benefit_plan_id, payroll_id, benefit_type, suffix='.xlsx'):
+                                 dry_run, sheet, benefit_plan_id, payroll_id, benefit_type, suffix='.xlsx',
+                                 correcoes_b64=None, suspender_ausentes=False, suspensos_esperados=None):
     from payroll.management.commands.import_beneficiarios_excel import Command
     tmp_excel_path = None
+    tmp_corrections_path = None
     try:
         tmp_excel_path = _write_temp_file(excel_b64, suffix, 'kenon_import_')
+        if correcoes_b64:
+            tmp_corrections_path = _write_temp_file(correcoes_b64, '.csv', 'kenon_correcoes_')
         cmd = Command()
         out = StringIO()
         cmd.stdout = out
@@ -142,6 +146,9 @@ def importar_beneficiarios_task(client_mutation_id, excel_b64, username,
             sheet=sheet,
             benefit_plan_id=benefit_plan_id,
             payroll_id=payroll_id,
+            correcoes=tmp_corrections_path,
+            suspender_ausentes=suspender_ausentes,
+            suspensos_esperados=suspensos_esperados,
             verbosity=1, no_color=False, force_color=False,
         )
         _update_mutation_log(client_mutation_id, 2, json_ext={'output': out.getvalue()})
@@ -151,11 +158,12 @@ def importar_beneficiarios_task(client_mutation_id, excel_b64, username,
         logger.error(f"[importar_beneficiarios_task] {exc}")
         _update_mutation_log(client_mutation_id, 1, error=str(exc))
     finally:
-        if tmp_excel_path:
-            try:
-                os.unlink(tmp_excel_path)
-            except Exception:
-                pass
+        for path in (tmp_excel_path, tmp_corrections_path):
+            if path:
+                try:
+                    os.unlink(path)
+                except Exception:
+                    pass
 
 
 @shared_task

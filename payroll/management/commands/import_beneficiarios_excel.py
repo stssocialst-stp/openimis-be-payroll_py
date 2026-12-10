@@ -25,7 +25,25 @@ Agregado já importado do CSU 2026 (import_csu_2026):
     anterior fica como OTHER RELATIVE e entrega os dados do agregado) e seguem as Fases 2 e 3. INDEX diferente do CSU ou titular
     fora da composição do agregado → CONFLITO.
 
---correcoes: CSV de correcções DPSSF; as linhas INDEX_LISTA corrigem o INDEX CSU2026 da lista.
+--correcoes: CSV de correcções DPSSF; as linhas INDEX_LISTA corrigem o INDEX CSU2026 da lista e as
+linhas NOME corrigem o nome do titular (a lista tem de trazer o nome novo).
+
+--suspender-ausentes (com --benefit-plan-id): os agregados ACTIVE no programa que não constam do
+ficheiro passam a SUSPENDED, para não entrarem na folha seguinte (saídas da lista; pedido DPSSF de
+10/12/2026). Nada é apagado. Um agregado suspenso que volte à lista é reactivado na Fase 2.
+--suspensos-esperados N: número de agregados que saem, visto na simulação; se não for este, o comando
+pára antes de gravar.
+
+Casos indicados no ficheiro de correcções (para a DPSSF carregar a lista sem intervenção técnica);
+o index pode ser o INDEX CSU ou o NIA do agregado:
+    OBITO: valor_anterior = BI ou nome do membro, valor_novo = data (opcional). Corre depois das linhas
+           da lista, por isso a mudança de chefe da lista já está feita; o chefe ou o titular → CONFLITO.
+    SAIDA: agregado fora da lista que sai com o estado indicado (SUSPENDED ou GRADUATED), em vez de
+           SUSPENDED; o motivo (referencia) fica em GroupBeneficiary.json_ext.saida.
+
+O relatório lista também quem entra no programa, as mudanças de conta (NIB do titular do agregado) e
+os NIB repetidos na lista (CONFLITO). No carregamento com programa corre no fim a verificação dos
+titulares activos (contagem e NIB repetidos).
 BI repetido no ficheiro: as linhas são importadas como pessoas distintas e sinalizadas.
 
 Agregado que não veio do CSU — correspondência com registos existentes (hierarquia):
@@ -117,7 +135,14 @@ class Command(BaseCommand):
         parser.add_argument('--benefit-type', type=str, default='CASH',
                             help='Tipo de benefício para BenefitConsumption (default: CASH)')
         parser.add_argument('--correcoes', type=str, default=None,
-                            help='CSV de correcções DPSSF; usa as linhas INDEX_LISTA (INDEX errado → correcto)')
+                            help='CSV de correcções DPSSF; usa as linhas INDEX_LISTA (INDEX errado → correcto) '
+                                 'e NOME (nome correcto do titular)')
+        parser.add_argument('--suspensos-esperados', type=int, default=None,
+                            help='Com --suspender-ausentes: número de agregados que saem; se for outro, '
+                                 'pára antes de gravar')
+        parser.add_argument('--suspender-ausentes', action='store_true', default=False,
+                            help='Com --benefit-plan-id: suspende no programa os agregados activos que não '
+                                 'constam do ficheiro (não apaga nada; o histórico mantém-se)')
 
     def handle(self, *args, **options):
         try:
@@ -170,14 +195,28 @@ class Command(BaseCommand):
             except Exception:
                 raise CommandError(f"BenefitPlan não encontrado: {benefit_plan_id}")
 
-        index_fixes = {}
-        # .get: a tarefa Celery chama handle() directamente, sem esta opção
+        # .get: a tarefa Celery chama handle() directamente, sem estas opções
+        suspend_absent = options.get('suspender_ausentes', False)
+        if suspend_absent and not benefit_plan_id:
+            raise CommandError("--suspender-ausentes exige --benefit-plan-id")
+        expected_exits = options.get('suspensos_esperados')
+        if expected_exits is not None and not suspend_absent:
+            raise CommandError("--suspensos-esperados exige --suspender-ausentes")
+
+        index_fixes, name_fixes = {}, {}
+        deaths, exits = [], []
         correcoes_path = options.get('correcoes')
         if correcoes_path:
             try:
-                index_fixes = csu2026.list_index_corrections(csu2026.load_corrections(correcoes_path))
+                corrections = csu2026.load_corrections(correcoes_path)
             except csu2026.CsuFileError as exc:
                 raise CommandError(str(exc))
+            index_fixes = csu2026.list_index_corrections(corrections)
+            name_fixes = csu2026.name_corrections(corrections)
+            deaths = csu2026.corrections_of_type(corrections, csu2026.CORRECTION_DEATH)
+            exits = csu2026.corrections_of_type(corrections, csu2026.CORRECTION_EXIT)
+            if exits and not suspend_absent:
+                raise CommandError("As correcções SAIDA exigem --suspender-ausentes")
 
         # Pré-carregar localidades
         location_cache = csu2026.build_district_cache()
@@ -213,6 +252,11 @@ class Command(BaseCommand):
             'benef_created': 0, 'benef_reactivated': 0,
             'bc_created': 0,
             'titular_csu': 0, 'primary_changed': 0, 'head_changed': 0,
+            'suspensos': [], 'graduados': [],
+            'entram': [],
+            'mudancas_conta': [],
+            'obitos': [],
+            'verificacao': None,
             'conflicts': [],
             'correcoes': [],
             'bi_repetido': [],
@@ -226,7 +270,54 @@ class Command(BaseCommand):
         claimed_ids = set()
 
         # Identificadores já vistos neste ficheiro (detectar duplicados no Excel)
-        seen = {'INDEX CSU2026': {}, 'NIA': {}, 'BI': {}}
+        seen = {'INDEX CSU2026': {}, 'NIA': {}, 'BI': {}, 'NIB': {}}
+
+        # NIA de todas as linhas do ficheiro, mesmo as que vão dar conflito ou erro: só os agregados que
+        # não constam do ficheiro saem do programa (--suspender-ausentes). Lido antes de gravar, para
+        # confirmar o número de saídas (--suspensos-esperados) sem alterar nada.
+        file_nias, index_to_nia, rows_without_nia = set(), {}, 0
+        for row in rows[1:]:
+            if all(v is None for v in row):
+                continue
+            nia = self._as_text(col(row, 'agregado_id'))[0]
+            if nia:
+                file_nias.add(nia)
+                index = self._as_text(col(row, 'INDEX CSU2026'))[0]
+                if index:
+                    index_to_nia.setdefault(index_fixes[index].new_value if index in index_fixes else index, nia)
+            else:
+                rows_without_nia += 1
+
+        exit_by_nia = {}
+        if suspend_absent:
+            if rows_without_nia:
+                raise CommandError(
+                    f"{rows_without_nia} linha(s) sem agregado_id: não é possível saber quem sai do programa. "
+                    f"Corrija a lista ou carregue sem --suspender-ausentes"
+                )
+            if benefit_plan.type != BenefitPlan.BenefitPlanType.GROUP_TYPE:
+                raise CommandError("--suspender-ausentes só se aplica a programas do tipo GROUP")
+            absent_nias = set(self._absent(benefit_plan, file_nias).values_list('group__code', flat=True))
+            for correction in exits:
+                group = self._correction_group(correction.index, index_to_nia)
+                if group is None:
+                    stats['errors'].append(f"SAIDA {correction.describe()}: agregado não encontrado")
+                elif group.code in file_nias:
+                    stats['errors'].append(f"SAIDA {correction.describe()}: o agregado {group.code} consta da "
+                                           f"lista — ignorada")
+                elif group.code not in absent_nias:
+                    stats['errors'].append(f"SAIDA {correction.describe()}: o agregado {group.code} não está "
+                                           f"activo no programa — ignorada")
+                else:
+                    exit_by_nia[group.code] = correction
+            if expected_exits is not None and expected_exits != len(absent_nias):
+                raise CommandError(
+                    f"Saem do programa {len(absent_nias)} agregado(s), mas eram esperados {expected_exits}. "
+                    f"Nada foi gravado: confirme a lista e o número na simulação"
+                )
+
+        # Titular da lista e mudança de chefe por agregado (para as correcções OBITO)
+        titular_by_group, head_changed_groups = {}, set()
 
         for line_num, row in enumerate(rows[1:], start=2):
             if all(v is None for v in row):
@@ -278,6 +369,18 @@ class Command(BaseCommand):
                 stats['correcoes'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {fix.describe()}")
                 index_csu = fix.new_value
 
+            # Nome corrigido pela DPSSF: só se aplica se a lista já traz o nome correcto
+            new_name = None
+            name_fix = name_fixes.get(index_csu)
+            if name_fix is not None:
+                if normalize_name(nome_chefe) != normalize_name(name_fix.new_value):
+                    stats['conflicts'].append(
+                        f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — a correcção de nome indica "
+                        f"'{name_fix.new_value}', diferente do nome na lista"
+                    )
+                    continue
+                new_name = name_fix.new_value.strip()
+
             duplicated = self._check_duplicates_in_file(
                 seen, line_num, {'INDEX CSU2026': index_csu, 'NIA': agregado_id}
             )
@@ -285,6 +388,11 @@ class Command(BaseCommand):
                 stats['conflicts'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {duplicated}")
                 continue
             # BI repetido: importar e sinalizar, sem fusão (decisão DPSSF de 23/11)
+            repeated_nib = self._check_duplicates_in_file(seen, line_num, {'NIB': nib})
+            if repeated_nib:
+                stats['conflicts'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {repeated_nib}: "
+                                          f"a mesma conta não pode receber por dois agregados")
+                continue
             repeated_bi = self._check_duplicates_in_file(seen, line_num, {'BI': bi_str})
             if repeated_bi:
                 stats['bi_repetido'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {repeated_bi}")
@@ -315,17 +423,25 @@ class Command(BaseCommand):
                 stats['conflicts'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {conflict}")
                 continue
 
+            previous_nib = self._household_nib(group, individual)
+
             try:
                 with transaction.atomic():
                     if csu_titular:
                         # ──────────────────────────────
                         # FASE 1 (agregado do CSU) — titular entre os membros, sem criar pessoas
                         # ──────────────────────────────
-                        self._update_csu_titular(
+                        previous_name = csu2026.display_name(individual.first_name, individual.last_name)
+                        renamed = self._update_csu_titular(
                             individual=individual, bi_str=bi_str, dob=dob, nib=nib, pan=pan,
                             subconta=subconta, categoria=categoria, index_csu=index_csu,
-                            username=username, dry_run=dry_run,
+                            new_name=new_name, username=username, dry_run=dry_run,
                         )
+                        if renamed:
+                            stats['correcoes'].append(
+                                f"Linha {line_num}: NIA={agregado_id} — nome {previous_name} → {new_name} "
+                                f"({name_fix.reference})"
+                            )
                         stats['ind_updated'] += 1
                         stats['titular_csu'] += 1
                         if self._ensure_primary_recipient(group=group, individual=individual,
@@ -334,6 +450,11 @@ class Command(BaseCommand):
                         if self._ensure_csu_head(group=group, individual=individual,
                                                  username=username, dry_run=dry_run):
                             stats['head_changed'] += 1
+                            head_changed_groups.add(group.id)
+                        elif renamed and not dry_run:
+                            # O Group guarda uma cópia do json_ext do chefe (nome nos ecrãs)
+                            from core.models import User
+                            csu2026_agregado.align_group(group, User.objects.get(username=username))
                         effective_nib = self._effective_nib(individual)
                         self.stdout.write(
                             f"  {'[DRY] ' if dry_run else ''}Linha {line_num}: {nome_chefe} "
@@ -402,6 +523,16 @@ class Command(BaseCommand):
                         if gi_created:
                             stats['gi_created'] += 1
 
+                        if not dry_run:
+                            # O Group guarda uma cópia do json_ext do chefe (nome e distrito nos ecrãs)
+                            from core.models import User
+                            csu2026_agregado.align_group(group, User.objects.get(username=username))
+
+                    titular_by_group[group.id] = individual.id
+                    if previous_nib and effective_nib and previous_nib != effective_nib:
+                        stats['mudancas_conta'].append(
+                            f"NIA {agregado_id}: {self._mask(previous_nib)} → {self._mask(effective_nib)}")
+
                     # Sem NIB o agregado fica registado, mas as Fases 2 e 3 não correm
                     if not effective_nib:
                         stats['sem_nib'].append(
@@ -422,8 +553,10 @@ class Command(BaseCommand):
                             )
                             if benef_result == 'created':
                                 stats['benef_created'] += 1
+                                stats['entram'].append(f"NIA {agregado_id} — {nome_chefe}")
                             elif benef_result == 'reactivated':
                                 stats['benef_reactivated'] += 1
+                                stats['entram'].append(f"NIA {agregado_id} — {nome_chefe} (reactivado)")
 
                         # ──────────────────────────────
                         # FASE 3 — BenefitConsumption
@@ -452,7 +585,142 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.ERROR(f"  {msg}"))
                 logger.exception("[import_beneficiarios_excel] %s", msg)
 
+        for correction in deaths:
+            self._register_death(correction, index_to_nia=index_to_nia, titular_by_group=titular_by_group,
+                                 head_changed_groups=head_changed_groups, stats=stats, username=username,
+                                 dry_run=dry_run)
+
+        if suspend_absent:
+            self._suspend_absent(benefit_plan=benefit_plan, file_nias=file_nias, exit_by_nia=exit_by_nia,
+                                 source=excel_path.name, stats=stats, username=username, dry_run=dry_run)
+
+        if benefit_plan and benefit_plan.type == BenefitPlan.BenefitPlanType.GROUP_TYPE and not dry_run:
+            stats['verificacao'] = self._check_active_titulars(benefit_plan, stats)
+
         self._print_summary(stats, dry_run, benefit_plan_id, payroll_id)
+
+    @staticmethod
+    def _absent(benefit_plan, file_nias):
+        from social_protection.models import BeneficiaryStatus, GroupBeneficiary
+
+        return (GroupBeneficiary.objects
+                .filter(benefit_plan=benefit_plan, status=BeneficiaryStatus.ACTIVE, is_deleted=False)
+                .exclude(group__code__in=file_nias))
+
+    def _suspend_absent(self, *, benefit_plan, file_nias, exit_by_nia, source, stats, username, dry_run):
+        """
+        Agregados ACTIVE no programa que não constam do ficheiro saem do programa (pedido DPSSF de
+        10/12/2026: saídas da lista de pagamento): SUSPENDED, ou o estado da correcção SAIDA. Nada é
+        apagado; o histórico mantém-se e o motivo fica em json_ext.saida.
+        """
+        from social_protection.models import BeneficiaryStatus
+
+        today = date.today().isoformat()
+        with transaction.atomic():
+            for beneficiary in self._absent(benefit_plan, file_nias).select_related('group').order_by('group__code'):
+                code = beneficiary.group.code
+                correction = exit_by_nia.get(code)
+                if correction and correction.new_value == BeneficiaryStatus.GRADUATED:
+                    new_status, key = BeneficiaryStatus.GRADUATED, 'graduados'
+                    stats[key].append(f"NIA {code} — graduado ({correction.reference})")
+                else:
+                    new_status, key = BeneficiaryStatus.SUSPENDED, 'suspensos'
+                    reason = f" ({correction.reference})" if correction else ''
+                    stats[key].append(f"NIA {code} — suspenso no programa (não consta da lista){reason}")
+                if not dry_run:
+                    beneficiary.status = new_status
+                    json_ext = dict(beneficiary.json_ext or {})
+                    json_ext['saida'] = {
+                        'estado': new_status,
+                        'motivo': correction.reference if correction else 'não consta da lista de pagamento',
+                        'lista': source,
+                        'data': today,
+                    }
+                    beneficiary.json_ext = json_ext
+                    beneficiary.save(username=username)
+
+    @staticmethod
+    def _correction_group(key, index_to_nia):
+        """Agregado activo de uma correcção: index = NIA, ou INDEX CSU (da lista ou do CSU)."""
+        from individual.models import Group
+
+        active = Group.objects.filter(is_deleted=False)
+        key = (key or '').strip()
+        nia = index_to_nia.get(key)
+        candidates = [active.filter(code=key.upper())]
+        if nia:
+            candidates.append(active.filter(code=nia))
+        candidates.append(active.filter(json_ext__csu2026_agregado__index=key))
+        if key.isdigit():
+            candidates.append(active.filter(json_ext__csu2026_agregado__index=int(key)))
+        for queryset in candidates:
+            found = list(queryset[:2])
+            if len(found) == 1:
+                return found[0]
+        return None
+
+    def _register_death(self, correction, *, index_to_nia, titular_by_group, head_changed_groups, stats,
+                        username, dry_run):
+        """Correcção OBITO, depois das linhas da lista (a mudança de chefe da lista já foi feita)."""
+        from core.models import User
+        from individual.models import GroupIndividual
+
+        label = correction.describe()
+        group = self._correction_group(correction.index, index_to_nia)
+        if group is None:
+            stats['conflicts'].append(f"OBITO {label}: agregado não encontrado")
+            return
+        members = csu2026_agregado.active_members(group)
+        person = correction.previous_value
+        try:
+            if person.isdigit():
+                gi = csu2026_agregado.find_member(members, bi=person)
+            else:
+                gi = csu2026_agregado.find_member(members, name=person)
+        except csu2026_agregado.MemberNotFound as exc:
+            stats['conflicts'].append(f"OBITO {label}: agregado {group.code} — {exc}")
+            return
+        name = csu2026.display_name(gi.individual.first_name, gi.individual.last_name)
+        if titular_by_group.get(group.id) == gi.individual_id:
+            stats['conflicts'].append(f"OBITO {label}: {name} é o titular do agregado {group.code} na lista")
+            return
+        # Na simulação a mudança de chefe da lista não foi gravada
+        head_leaves = dry_run and group.id in head_changed_groups
+        if gi.role == GroupIndividual.Role.HEAD and not head_leaves:
+            stats['conflicts'].append(f"OBITO {label}: {name} é o chefe do agregado {group.code}; a lista tem "
+                                      f"de indicar o novo titular")
+            return
+        if not dry_run:
+            with transaction.atomic():
+                csu2026_agregado.register_death(group, gi, death_date=csu2026.to_date(correction.new_value),
+                                                reference=correction.reference,
+                                                user=User.objects.get(username=username))
+        stats['obitos'].append(f"NIA {group.code}: {name} deixa de ser membro activo ({correction.reference})")
+
+    def _check_active_titulars(self, benefit_plan, stats):
+        """Depois de gravar: agregados activos no programa, titulares e NIB repetidos entre eles."""
+        from collections import Counter
+        from individual.models import GroupIndividual
+        from social_protection.models import BeneficiaryStatus, GroupBeneficiary
+
+        groups = GroupBeneficiary.objects.filter(benefit_plan=benefit_plan, status=BeneficiaryStatus.ACTIVE,
+                                                 is_deleted=False).values('group_id')
+        titulars = GroupIndividual.objects.filter(group_id__in=groups, is_deleted=False,
+                                                  recipient_type=GroupIndividual.RecipientType.PRIMARY,
+                                                  ).select_related('individual', 'group')
+        nibs = Counter()
+        owners = {}
+        for gi in titulars:
+            nib = self._effective_nib(gi.individual)
+            if nib:
+                nibs[nib] += 1
+                owners.setdefault(nib, []).append(gi.group.code)
+        repeated = {nib: owners[nib] for nib, count in nibs.items() if count > 1}
+        for nib, codes in repeated.items():
+            stats['errors'].append(f"NIB {self._mask(nib)} repetido entre titulares activos: {', '.join(codes)} — "
+                                   f"não criar a folha antes de corrigir")
+        return (f"agregados activos: {groups.count()} | titulares: {titulars.count()} | "
+                f"NIB repetidos: {len(repeated)}")
 
     # ────────────────────────────────────────────────────────
     # Relatório
@@ -470,22 +738,36 @@ class Command(BaseCommand):
         self.stdout.write(f"Destinatário principal mudado: {stats['primary_changed']}")
         self.stdout.write(f"Chefe do agregado mudado  : {stats['head_changed']}")
         self.stdout.write(f"Correcções DPSSF aplicadas: {len(stats['correcoes'])}")
+        self.stdout.write(f"Mudanças de conta (NIB)   : {len(stats['mudancas_conta'])}")
+        self.stdout.write(f"Óbitos registados         : {len(stats['obitos'])}")
         self.stdout.write(f"BI repetido (sinalizado)  : {len(stats['bi_repetido'])}")
         if benefit_plan_id:
             self.stdout.write(f"Beneficiários criados     : {stats['benef_created']}")
             self.stdout.write(f"Beneficiários reactivados : {stats['benef_reactivated']}")
+            self.stdout.write(f"Entram no programa        : {len(stats['entram'])}")
+            self.stdout.write(f"Suspensos (fora da lista) : {len(stats['suspensos'])}")
+            if stats['graduados']:
+                self.stdout.write(f"Graduados (fora da lista) : {len(stats['graduados'])}")
         if payroll_id:
             self.stdout.write(f"BenefitConsumption criados: {stats['bc_created']}")
         self.stdout.write(f"Conflitos (não alterados) : {len(stats['conflicts'])}")
         self.stdout.write(f"Sem NIB (não habilitados) : {len(stats['sem_nib'])}")
         self.stdout.write(f"Avisos de formatação      : {len(stats['warnings'])}")
         self.stdout.write(f"Erros                     : {len(stats['errors'])}")
+        if stats['verificacao']:
+            self.stdout.write(f"Verificação final         : {stats['verificacao']}")
         if dry_run:
             self.stdout.write(self.style.WARNING("MODO DRY-RUN — nenhuma alteração foi guardada"))
 
         sections = [
             ('CONFLITOS — linhas não alteradas, requerem análise', stats['conflicts'], self.style.ERROR),
             ('CORRECÇÕES DPSSF APLICADAS', stats['correcoes'], self.style.WARNING),
+            ('ENTRAM NO PROGRAMA', stats['entram'], self.style.SUCCESS),
+            ('SUSPENSOS NO PROGRAMA — agregados activos que não constam da lista', stats['suspensos'],
+             self.style.WARNING),
+            ('GRADUADOS — agregados que saem do programa por graduação', stats['graduados'], self.style.WARNING),
+            ('MUDANÇAS DE CONTA — NIB do titular do agregado', stats['mudancas_conta'], self.style.WARNING),
+            ('ÓBITOS — deixam de ser membros activos do agregado', stats['obitos'], self.style.WARNING),
             ('BI REPETIDO NO FICHEIRO — importado e sinalizado, sem fusão', stats['bi_repetido'], self.style.WARNING),
             ('SEM NIB VÁLIDO — não habilitados para pagamento', stats['sem_nib'], self.style.WARNING),
             ('AVISOS DE FORMATAÇÃO', stats['warnings'], self.style.WARNING),
@@ -557,6 +839,22 @@ class Command(BaseCommand):
                 seen[label][value] = line_num
         return None
 
+    @staticmethod
+    def _mask(nib):
+        return f"{nib[:6]}***{nib[-4:]}" if len(nib) > 10 else f"{nib[:6]}***"
+
+    def _household_nib(self, group, individual):
+        """NIB do titular (PRIMARY) actual do agregado, antes desta lista; '' se não houver."""
+        from individual.models import GroupIndividual
+
+        if group is not None and not group._state.adding:
+            gi = (GroupIndividual.objects.filter(group=group, is_deleted=False,
+                                                 recipient_type=GroupIndividual.RecipientType.PRIMARY)
+                  .select_related('individual').first())
+            if gi is not None:
+                return self._effective_nib(gi.individual)
+        return self._effective_nib(individual) if individual is not None else ''
+
     def _effective_nib(self, individual):
         # Mesma ordem usada pelo StrategyBistpPayment no envio
         json_ext = individual.json_ext or {}
@@ -616,11 +914,18 @@ class Command(BaseCommand):
         )
 
     def _update_csu_titular(self, *, individual, bi_str, dob, nib, pan, subconta, categoria,
-                            index_csu, username, dry_run):
+                            index_csu, username, dry_run, new_name=None):
         """
         Titular que já veio do CSU: grava os dados de pagamento da lista. Nome, sexo e parentesco
-        ficam os do CSU; a data de nascimento da lista só substitui uma data estimada.
+        ficam os do CSU, excepto o nome corrigido pela DPSSF (new_name, correcção NOME); a data de
+        nascimento da lista só substitui uma data estimada. Devolve True se o nome mudou.
         """
+        renamed = False
+        if new_name and csu2026.person_name_key(individual.first_name, individual.last_name) \
+                != normalize_name(new_name):
+            individual.first_name, individual.last_name = csu2026.split_name(new_name)
+            renamed = True
+
         json_ext = dict(individual.json_ext or {})
         if nib:
             individual.nib = nib
@@ -650,6 +955,7 @@ class Command(BaseCommand):
 
         if not dry_run and individual.is_dirty(check_relationship=True):
             individual.save(username=username)
+        return renamed
 
     def _ensure_primary_recipient(self, *, group, individual, username, dry_run):
         """O titular da lista passa a destinatário principal; o serviço do grupo despromove o anterior."""
@@ -800,6 +1106,9 @@ class Command(BaseCommand):
             json_ext['index_csu2026'] = index_csu
         # NIA nunca é alterado: num registo existente é igual (caso contrário seria conflito)
         json_ext.setdefault('agregado_id', agregado_id)
+        # Chaves lidas pelos ecrãs (nome, identidade, distrito), como nos agregados do CSU
+        csu2026.apply_display_fields(json_ext, first_name=first_name, last_name=last_name,
+                                     district=csu2026.district_name(individual.location))
         individual.json_ext = json_ext
 
         if not dry_run:

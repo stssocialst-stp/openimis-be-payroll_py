@@ -104,7 +104,18 @@ DISTRICT_ALIASES = {
 CORRECTION_NIA = 'NIA'
 CORRECTION_LIST_INDEX = 'INDEX_LISTA'
 CORRECTION_NO_MEMBERS_EXCEPTION = 'EXCECAO_SEM_MEMBROS'
-CORRECTION_TYPES = {CORRECTION_NIA, CORRECTION_LIST_INDEX, CORRECTION_NO_MEMBERS_EXCEPTION}
+# Nome do titular corrigido pela DPSSF (lista de pagamento): aplicado por import_beneficiarios_excel
+CORRECTION_NAME = 'NOME'
+# Casos da lista de pagamento indicados pela DPSSF (import_beneficiarios_excel); index = INDEX CSU ou NIA:
+#   OBITO: valor_anterior = BI ou nome do membro, valor_novo = data do óbito (AAAA-MM-DD, opcional)
+#   SAIDA: agregado fora da lista; valor_novo = estado com que sai do programa (SUSPENDED ou GRADUATED)
+CORRECTION_DEATH = 'OBITO'
+CORRECTION_EXIT = 'SAIDA'
+EXIT_STATUSES = ('SUSPENDED', 'GRADUATED')
+CORRECTION_TYPES = {CORRECTION_NIA, CORRECTION_LIST_INDEX, CORRECTION_NO_MEMBERS_EXCEPTION, CORRECTION_NAME,
+                    CORRECTION_DEATH, CORRECTION_EXIT}
+# Tipos sem valor_novo obrigatório
+OPTIONAL_NEW_VALUE_TYPES = {CORRECTION_NO_MEMBERS_EXCEPTION, CORRECTION_DEATH}
 
 
 class CsuFileError(Exception):
@@ -362,6 +373,13 @@ class Correction:
             return f"INDEX {self.index}: NIA {self.previous_value or '?'} → {self.new_value} ({self.reference})"
         if self.type == CORRECTION_LIST_INDEX:
             return f"lista: INDEX {self.index} → {self.new_value} ({self.reference})"
+        if self.type == CORRECTION_NAME:
+            return f"INDEX {self.index}: nome {self.previous_value or '?'} → {self.new_value} ({self.reference})"
+        if self.type == CORRECTION_DEATH:
+            when = f" em {self.new_value}" if self.new_value else ''
+            return f"{self.index}: óbito de {self.previous_value}{when} ({self.reference})"
+        if self.type == CORRECTION_EXIT:
+            return f"{self.index}: sai do programa como {self.new_value} ({self.reference})"
         return f"INDEX {self.index}: excepção à exclusão de agregados sem membros ({self.reference})"
 
 
@@ -403,8 +421,21 @@ def load_corrections(path):
             )
             if not correction.index:
                 raise CsuFileError(f"Correcções, linha {line}: index em falta")
-            if kind != CORRECTION_NO_MEMBERS_EXCEPTION and not correction.new_value:
+            if kind not in OPTIONAL_NEW_VALUE_TYPES and not correction.new_value:
                 raise CsuFileError(f"Correcções, linha {line}: valor_novo em falta")
+            if kind == CORRECTION_DEATH:
+                if not correction.previous_value:
+                    raise CsuFileError(f"Correcções, linha {line}: OBITO sem BI ou nome em valor_anterior")
+                if correction.new_value and to_date(correction.new_value) is None:
+                    raise CsuFileError(f"Correcções, linha {line}: data do óbito inválida '{correction.new_value}' "
+                                       f"(use AAAA-MM-DD)")
+            if kind == CORRECTION_EXIT:
+                correction.new_value = correction.new_value.upper()
+                if correction.new_value not in EXIT_STATUSES:
+                    raise CsuFileError(f"Correcções, linha {line}: SAIDA aceita {' ou '.join(EXIT_STATUSES)}, "
+                                       f"não '{correction.new_value}'")
+            if not correction.reference and kind in (CORRECTION_DEATH, CORRECTION_EXIT):
+                raise CsuFileError(f"Correcções, linha {line}: {kind} exige a referência (origem ou motivo)")
             corrections.append(correction)
     return corrections
 
@@ -412,6 +443,15 @@ def load_corrections(path):
 def list_index_corrections(corrections):
     """INDEX da lista de pagamento → Correction com o INDEX correcto."""
     return {c.index: c for c in corrections if c.type == CORRECTION_LIST_INDEX}
+
+
+def name_corrections(corrections):
+    """INDEX CSU → Correction com o nome correcto do titular."""
+    return {c.index: c for c in corrections if c.type == CORRECTION_NAME}
+
+
+def corrections_of_type(corrections, kind):
+    return [c for c in corrections if c.type == kind]
 
 
 # ────────────────────────────────────────────────────────────
