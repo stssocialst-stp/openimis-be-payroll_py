@@ -112,6 +112,9 @@ class PayrollConfig(AppConfig):
         self.__load_config(cfg)
         self.__register_filters_and_payment_methods()
 
+        from payroll.export_patches import register_export_patches
+        register_export_patches()
+
     @classmethod
     def __load_config(cls, cfg):
         """

@@ -11,6 +11,7 @@ from payroll.views_beneficiarios import (
     beneficiarios_backup_download,
     beneficiarios_limpar,
     beneficiarios_importar,
+    beneficiarios_importar_acesso,
     beneficiarios_restore,
     beneficiarios_sincronizar,
 )
@@ -24,6 +25,7 @@ urlpatterns = [
     path('beneficiarios/backup/<str:client_mutation_id>/download/', beneficiarios_backup_download),
     path('beneficiarios/limpar/', beneficiarios_limpar),
     path('beneficiarios/importar/', beneficiarios_importar),
+    path('beneficiarios/importar/acesso/', beneficiarios_importar_acesso),
     path('beneficiarios/restore/', beneficiarios_restore),
     path('beneficiarios/sincronizar/', beneficiarios_sincronizar),
 ]

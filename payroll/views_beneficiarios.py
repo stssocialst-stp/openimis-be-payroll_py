@@ -190,6 +190,18 @@ def beneficiarios_limpar(request):
     }, status=status.HTTP_202_ACCEPTED)
 
 
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def beneficiarios_importar_acesso(request):
+    """
+    Diz ao frontend se o utilizador pode carregar a lista de pagamento (mostrar o ecrã «Carregar lista»).
+    Mesma regra do POST beneficiarios/importar/: is_staff ou o direito 208001.
+
+    Resposta: {"pode_carregar": true|false}
+    """
+    return Response({'pode_carregar': _require_import_right(request) is None})
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def beneficiarios_importar(request):
