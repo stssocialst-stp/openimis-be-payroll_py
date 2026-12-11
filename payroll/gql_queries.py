@@ -58,6 +58,9 @@ class BenefitAttachmentGQLType(DjangoObjectType):
 class BenefitConsumptionGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
     benefit_attachment = graphene.List(BenefitAttachmentGQLType)
+    nia = graphene.String(description="Código (NIA) do agregado do beneficiário")
+    beneficiary_status = graphene.String(
+        description="Estado do beneficiário no programa da folha (ACTIVE, SUSPENDED, GRADUATED, POTENTIAL)")
 
     class Meta:
         model = BenefitConsumption
@@ -88,6 +91,68 @@ class BenefitConsumptionGQLType(DjangoObjectType):
         if hasattr(self, '_prefetched_objects_cache') and 'benefitattachment_set' in self._prefetched_objects_cache:
             return [a for a in self.benefitattachment_set.all() if not a.is_deleted]
         return BenefitAttachment.objects.filter(benefit_id=self.id, is_deleted=False)
+
+    def resolve_nia(self, info):
+        return _benefit_household(self)['nia']
+
+    def resolve_beneficiary_status(self, info):
+        return _benefit_household(self)['status']
+
+
+def _benefit_household(benefit):
+    """
+    NIA e estado no programa do beneficiário de uma linha da folha (calculado uma vez por linha).
+
+    - nia: código do agregado em que a pessoa é membro activo; havendo mais de um, o que está no
+      programa da folha. Sem agregado activo (por exemplo, óbito registado depois do pagamento), o
+      agregado do NIA guardado na pessoa pela importação (json_ext.agregado_id).
+    - status: estado desse agregado (GroupBeneficiary) no programa da folha; em programas
+      individuais, o estado da pessoa (Beneficiary). None se não estiver no programa.
+    """
+    cached = getattr(benefit, '_household_cache', None)
+    if cached is not None:
+        return cached
+
+    from individual.models import Group, GroupIndividual
+    from social_protection.models import Beneficiary, GroupBeneficiary
+
+    link = (PayrollBenefitConsumption.objects
+            .filter(benefit_id=benefit.id, is_deleted=False, payroll__is_deleted=False)
+            .select_related('payroll__payment_plan')
+            .order_by('-date_created')
+            .first())
+    payment_plan = link.payroll.payment_plan if link else None
+    benefit_plan_id = payment_plan.benefit_plan_id if payment_plan else None
+
+    groups = [gi.group for gi in GroupIndividual.objects
+              .filter(individual_id=benefit.individual_id, is_deleted=False, group__is_deleted=False)
+              .select_related('group')
+              .order_by('date_created')]
+    stored_nia = None
+    if not groups:
+        stored = (benefit.individual.json_ext or {}).get('agregado_id') if benefit.individual_id else None
+        stored_nia = str(stored).strip().upper() if stored else None
+        if stored_nia:
+            groups = list(Group.objects.filter(code=stored_nia, is_deleted=False)[:1])
+
+    group, status = (groups[0] if groups else None), None
+    if benefit_plan_id:
+        group_statuses = dict(GroupBeneficiary.objects
+                              .filter(group__in=groups, benefit_plan_id=benefit_plan_id, is_deleted=False)
+                              .values_list('group_id', 'status'))
+        in_plan = [g for g in groups if g.id in group_statuses]
+        if in_plan:
+            group, status = in_plan[0], group_statuses[in_plan[0].id]
+        else:
+            status = (Beneficiary.objects
+                      .filter(individual_id=benefit.individual_id, benefit_plan_id=benefit_plan_id,
+                              is_deleted=False)
+                      .values_list('status', flat=True)
+                      .first())
+
+    nia = group.code if group is not None else stored_nia
+    benefit._household_cache = {'nia': nia, 'status': status}
+    return benefit._household_cache
 
 
 class BistpPayrollSummaryGQLType(graphene.ObjectType):
