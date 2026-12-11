@@ -54,6 +54,12 @@ Agregado que não veio do CSU — correspondência com registos existentes (hier
   encontrado tiver NIA/INDEX/BI diferente do Excel, ou se o agregado já tiver
   outro chefe, a linha NÃO é alterada e fica no relatório de conflitos.
   O NIA de um registo existente nunca é alterado.
+  Excepções:
+    - BI em mais do que um Individual: só trava a linha se o INDEX e o NIA não identificarem ninguém;
+    - INDEX gravado é o errado de uma correcção INDEX_LISTA: aceite, e o registo fica com o correcto;
+    - o registo encontrado é a pessoa de uma correcção OBITO do agregado: o titular da lista é outra
+      pessoa, criada e ligada como chefe e destinatário principal; o óbito regista-se depois.
+  Quem tem o óbito registado (json_ext.obito) não é procurado como titular.
 
 Identificadores (NIA, BI, PAN, subconta, NIB, INDEX CSU2026) são tratados como
 texto. Se a célula estiver formatada como número no Excel é emitido um aviso; se
@@ -318,6 +324,17 @@ class Command(BaseCommand):
 
         # Titular da lista e mudança de chefe por agregado (para as correcções OBITO)
         titular_by_group, head_changed_groups = {}, set()
+        # INDEX correcto → INDEX errados (INDEX_LISTA): registos gravados com o INDEX errado
+        index_aliases = {}
+        for wrong, fix in index_fixes.items():
+            index_aliases.setdefault(fix.new_value, set()).add(wrong)
+        # Óbitos por NIA (index = NIA ou INDEX CSU): o titular da lista substitui a pessoa falecida
+        deaths_by_nia = {}
+        for correction in deaths:
+            key = (correction.index or '').strip()
+            nia = key.upper() if key.upper() in file_nias else index_to_nia.get(key)
+            if nia:
+                deaths_by_nia.setdefault(nia, []).append(correction)
 
         for line_num, row in enumerate(rows[1:], start=2):
             if all(v is None for v in row):
@@ -414,10 +431,12 @@ class Command(BaseCommand):
                 csu_titular = resolved is not None
                 if csu_titular:
                     individual, group = resolved
+                    replaced = None
                 else:
-                    individual, group = self._resolve_existing(
+                    individual, group, replaced = self._resolve_existing(
                         index_csu=index_csu, agregado_id=agregado_id, bi_str=bi_str,
-                        claimed_ids=claimed_ids,
+                        claimed_ids=claimed_ids, index_aliases=index_aliases,
+                        deaths=deaths_by_nia.get(agregado_id, ()),
                     )
             except _RowConflict as conflict:
                 stats['conflicts'].append(f"Linha {line_num}: {nome_chefe} (NIA={agregado_id}) — {conflict}")
@@ -522,6 +541,15 @@ class Command(BaseCommand):
                         )
                         if gi_created:
                             stats['gi_created'] += 1
+                        if replaced is not None:
+                            # O novo titular entra como chefe e destinatário principal; o GroupIndividual
+                            # despromove o falecido, cujo óbito é registado depois das linhas da lista.
+                            # Ao despromover o chefe anterior, o módulo individual volta a gravá-lo e tira
+                            # o PRIMARY ao novo: confirma-se o destinatário principal no fim.
+                            self._ensure_primary_recipient(group=group, individual=individual,
+                                                           username=username, dry_run=dry_run)
+                            stats['head_changed'] += 1
+                            head_changed_groups.add(group.id)
 
                         if not dry_run:
                             # O Group guarda uma cópia do json_ext do chefe (nome e distrito nos ecrãs)
@@ -663,7 +691,7 @@ class Command(BaseCommand):
                         username, dry_run):
         """Correcção OBITO, depois das linhas da lista (a mudança de chefe da lista já foi feita)."""
         from core.models import User
-        from individual.models import GroupIndividual
+        from individual.models import GroupIndividual, Individual
 
         label = correction.describe()
         group = self._correction_group(correction.index, index_to_nia)
@@ -672,6 +700,9 @@ class Command(BaseCommand):
             return
         members = csu2026_agregado.active_members(group)
         person = correction.previous_value
+        registered = Individual.objects.filter(**{f'json_ext__{csu2026_agregado.DEATH_KEY}__agregado': group.code})
+        if any(self._is_person(individual, person) for individual in registered):
+            return  # óbito já registado numa lista anterior
         try:
             if person.isdigit():
                 gi = csu2026_agregado.find_member(members, bi=person)
@@ -985,13 +1016,23 @@ class Command(BaseCommand):
         csu2026_agregado.align_group(group, User.objects.get(username=username))
         return True
 
-    def _resolve_existing(self, *, index_csu, agregado_id, bi_str, claimed_ids=()):
+    def _resolve_existing(self, *, index_csu, agregado_id, bi_str, claimed_ids=(), index_aliases=None,
+                          deaths=()):
         """
         Procura o Individual e o Group existentes pela hierarquia INDEX CSU2026 → NIA → BI.
         Levanta _RowConflict sempre que os dados não permitem uma correspondência segura.
+
+        - Um BI que corresponde a vários Individuals só trava a linha quando o INDEX e o NIA não
+          identificam ninguém (há BI repetidos entre agregados, sinalizados sem fusão).
+        - index_aliases (INDEX correcto → INDEX errados, correcções INDEX_LISTA): um registo com o INDEX
+          errado é aceite e passa a ter o INDEX correcto.
+        - deaths (correcções OBITO deste agregado): se o registo encontrado é a pessoa falecida, a lista
+          traz um novo titular, que é criado como outra pessoa em vez de escrever por cima do falecido.
+        Devolve (Individual ou None, Group ou None, Individual falecido que o titular substitui ou None).
         """
         from individual.models import Individual, Group, GroupIndividual
 
+        index_aliases = index_aliases or {}
         active = Individual.objects.filter(is_deleted=False)
         lookups = []
         if index_csu:
@@ -1007,11 +1048,23 @@ class Command(BaseCommand):
 
         matches = {}
         for label, queryset in lookups:
-            found = list(queryset[:2])
+            # Quem tem o óbito registado já não é titular de nenhum agregado
+            found = [ind for ind in queryset[:5]
+                     if csu2026_agregado.DEATH_KEY not in (ind.json_ext or {})][:2]
             if len(found) > 1:
+                if label == 'BI' and matches:
+                    continue  # INDEX/NIA já identificam o registo; o BI é confirmado abaixo
                 raise _RowConflict(f"{label} corresponde a mais do que um Individual no sistema")
             if found:
                 matches[label] = found[0]
+
+        replaced = None
+        for death in deaths:
+            deceased = next((ind for ind in matches.values() if self._is_person(ind, death.previous_value)), None)
+            if deceased is not None:
+                replaced = deceased
+                matches = {label: ind for label, ind in matches.items() if ind.id != deceased.id}
+                break
 
         distinct = {ind.id: ind for ind in matches.values()}
         if len(distinct) > 1:
@@ -1029,6 +1082,8 @@ class Command(BaseCommand):
                     ('BI', bi_str, 'bilhete_didentidade'),
             ):
                 stored_value = stored.get(key)
+                if label == 'INDEX CSU2026' and str(stored_value).strip() in index_aliases.get(row_value, ()):
+                    continue  # INDEX errado corrigido pela DPSSF; o registo passa a ter o correcto
                 if row_value and stored_value not in (None, '') and str(stored_value).strip() != row_value:
                     raise _RowConflict(
                         f"Individual existente ({individual.id}) tem {label}={stored_value}, Excel tem {row_value}"
@@ -1053,14 +1108,26 @@ class Command(BaseCommand):
             )
             if individual is not None:
                 other_heads = other_heads.exclude(individual=individual)
+            if replaced is not None:
+                other_heads = other_heads.exclude(individual=replaced)
             other_head = other_heads.select_related('individual').first()
             if other_head:
                 head = other_head.individual
                 raise _RowConflict(
                     f"agregado {agregado_id} já tem outro chefe: {head.first_name} {head.last_name} ({head.id})"
                 )
+        if replaced is not None and group is None:
+            raise _RowConflict(f"óbito indicado para o agregado {agregado_id}, mas o agregado não existe")
 
-        return individual, group
+        return individual, group, replaced
+
+    @staticmethod
+    def _is_person(individual, bi_or_name):
+        """O Individual é a pessoa indicada numa correcção (BI se for só algarismos, senão o nome)."""
+        value = (bi_or_name or '').strip()
+        if value.isdigit():
+            return csu2026.as_text((individual.json_ext or {}).get('bilhete_didentidade')) == value
+        return csu2026.person_name_key(individual.first_name, individual.last_name) == normalize_name(value)
 
     def _create_or_update_individual(self, *, individual, agregado_id, bi_str, first_name, last_name,
                                      dob, nib, sexo, pan, subconta, categoria, index_csu,

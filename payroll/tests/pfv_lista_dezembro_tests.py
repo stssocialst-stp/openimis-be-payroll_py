@@ -289,3 +289,134 @@ class PfvListaDezembroTest(TestCase):
         self.assertIsNone(_require_import_right(request(True, [])))
         self.assertIsNone(_require_import_right(request(False, ['208001'])))
         self.assertEqual(_require_import_right(request(False, [])).status_code, 403)
+
+
+class PfvListaSemCsuTest(TestCase):
+    """
+    Agregados carregados só a partir da lista de pagamento (como em produção, antes da importação do
+    CSU): um Individual por agregado, com NIA, INDEX e BI no json_ext.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from core.test_helpers import LogInHelper
+        from social_protection.models import BenefitPlan, BeneficiaryStatus, GroupBeneficiary
+        from social_protection.tests.data import service_add_payload
+
+        cls.user = LogInHelper().get_or_create_user_api(username='pfv_sem_csu')
+        cls.benefit_plan = BenefitPlan(**{**service_add_payload, 'type': BenefitPlan.BenefitPlanType.GROUP_TYPE})
+        cls.benefit_plan.save(username=cls.user.username)
+        cls.groups = {}
+        for code, index, first, last, bi in (
+                ('LS1AA1', '801', 'Albertina', 'Dias', '98652'),        # BI repetido entre agregados
+                ('LS1AA2', '802', 'Albetina', 'Marcelo', '98652'),
+                ('LS1AA3', '7218', 'Jaquiniza', 'Cardoso', '22579'),    # INDEX corrigido (7218 → 7467)
+                ('LS1AA4', '9600', 'Esmeralda', 'Pereira', '261743'),   # INDEX corrigido (9600 → 767)
+                ('LS1AA5', '803', 'Piquinina', 'Esteves', '234969'),    # chefe falecida
+        ):
+            cls.groups[code] = cls._household(code, index, first, last, bi)
+        # Outro registo com o BI 98652, fora destes agregados
+        cls._person('Outra', 'Pessoa', {'bilhete_didentidade': '98652'})
+        for group in cls.groups.values():
+            GroupBeneficiary(group=group, benefit_plan=cls.benefit_plan, status=BeneficiaryStatus.ACTIVE,
+                             json_ext={}).save(username=cls.user.username)
+
+    @classmethod
+    def _person(cls, first, last, json_ext):
+        from individual.models import Individual
+
+        individual = Individual(first_name=first, last_name=last, dob='1980-01-01', json_ext=json_ext)
+        individual.save(user=cls.user)
+        return individual
+
+    @classmethod
+    def _household(cls, code, index, first, last, bi):
+        from individual.models import Group, GroupIndividual
+
+        group = Group(code=code, json_ext={})
+        group.save(user=cls.user)
+        individual = cls._person(first, last, {'agregado_id': code, 'index_csu2026': index,
+                                               'bilhete_didentidade': bi, 'NIB': f'0002000000000000{index:0>5}'})
+        GroupIndividual(group=group, individual=individual, role=GroupIndividual.Role.HEAD,
+                        recipient_type=GroupIndividual.RecipientType.PRIMARY).save(user=cls.user)
+        return group
+
+    @staticmethod
+    def _rows():
+        return [
+            list_row('Albertina Dias', 'LS1AA1', '801', bi='98652', nib='000300000000000000001'),
+            list_row('Albetina Marcelo', 'LS1AA2', '802', bi='98652', nib='000300000000000000002'),
+            list_row('Jaquiniza Cardoso', 'LS1AA3', '7467', bi='22579', nib='000300000000000000003'),
+            list_row('Esmeralda Pereira', 'LS1AA4', '9600', bi='261743', nib='000300000000000000004'),
+            list_row('Edmer Quaresma', 'LS1AA5', '803', nib='000300000000000000005'),
+        ]
+
+    def _corrections(self):
+        handle, path = tempfile.mkstemp(suffix='.csv')
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            out.write('tipo,index,valor_anterior,valor_novo,referencia\n'
+                      'INDEX_LISTA,7218,,7467,Email DPSSF 23/11\n'
+                      'INDEX_LISTA,9600,,767,Email DPSSF 23/11\n'
+                      'OBITO,LS1AA5,234969,,Email DPSSF 10/12/2026\n')
+        self.addCleanup(os.remove, path)
+        return path
+
+    def _import(self, **options):
+        path = write_workbook(self, (('Folha1', LIST_HEADERS, self._rows()),))
+        out = StringIO()
+        call_command('import_beneficiarios_excel', path, username=self.user.username,
+                     benefit_plan_id=str(self.benefit_plan.id), suspender_ausentes=True,
+                     correcoes=self._corrections(), stdout=out, **options)
+        return out.getvalue()
+
+    def _titular(self, code):
+        from individual.models import GroupIndividual
+
+        gis = GroupIndividual.objects.filter(group=self.groups[code], is_deleted=False).select_related('individual')
+        return {(gi.individual.first_name, gi.role, gi.recipient_type) for gi in gis}
+
+    def _json(self, code):
+        from individual.models import GroupIndividual
+
+        return GroupIndividual.objects.get(group=self.groups[code], is_deleted=False).individual.json_ext
+
+    def test_simulacao(self):
+        output = self._import(dry_run=True)
+        self.assertIn('Conflitos (não alterados) : 0', output)
+        self.assertIn('Chefe do agregado mudado  : 1', output)
+        self.assertIn('Óbitos registados         : 1', output)
+        self.assertIn('Mudanças de conta (NIB)   : 5', output)
+        self.assertIn('Erros                     : 0', output)
+        self.assertEqual(self._titular('LS1AA5'), {('Piquinina', 'HEAD', 'PRIMARY')})
+
+    def test_bi_repetido_e_index_corrigido(self):
+        output = self._import()
+        self.assertIn('Conflitos (não alterados) : 0', output)
+        self.assertEqual(self._json('LS1AA1')['NIB'], '000300000000000000001')
+        self.assertEqual(self._json('LS1AA2')['NIB'], '000300000000000000002')
+        self.assertEqual(self._json('LS1AA3')['index_csu2026'], '7467')
+        self.assertEqual(self._json('LS1AA4')['index_csu2026'], '767')
+        self.assertEqual(self._json('LS1AA4')['NIB'], '000300000000000000004')
+
+    def test_obito_substitui_titular_sem_escrever_por_cima(self):
+        from individual.models import Individual
+
+        piquinina = Individual.objects.get(json_ext__bilhete_didentidade='234969')
+        output = self._import()
+        self.assertIn('NIA LS1AA5: Piquinina Esteves deixa de ser membro activo', output)
+        self.assertEqual(self._titular('LS1AA5'), {('Edmer', 'HEAD', 'PRIMARY')})
+        piquinina.refresh_from_db()
+        self.assertEqual((piquinina.first_name, piquinina.last_name), ('Piquinina', 'Esteves'))
+        self.assertEqual(piquinina.json_ext['obito']['agregado'], 'LS1AA5')
+        edmer = Individual.objects.get(first_name='Edmer')
+        self.assertNotEqual(edmer.id, piquinina.id)
+        self.assertEqual((edmer.nib, edmer.json_ext['index_csu2026']), ('000300000000000000005', '803'))
+        self.assertIn('Verificação final', output)
+        self.assertIn('agregados activos: 5 | titulares: 5 | NIB repetidos: 0', output)
+
+        # Mês seguinte, com o mesmo ficheiro de correcções: nada muda e não há conflitos
+        output = self._import()
+        self.assertIn('Conflitos (não alterados) : 0', output)
+        self.assertIn('Indivíduos criados        : 0', output)
+        self.assertIn('Óbitos registados         : 0', output)
+        self.assertEqual(self._titular('LS1AA5'), {('Edmer', 'HEAD', 'PRIMARY')})
