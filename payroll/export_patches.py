@@ -5,15 +5,18 @@ O Group não tem o chefe como campo (só a relação inversa GroupIndividual com
 do core só aceita campos directos. Por isso o nome do chefe é acrescentado por um patch, registado em
 social_protection.schema.Query.export_patches['group_beneficiary'] no arranque do payroll.
 
-Coluna acrescentada (quando a exportação inclui "group.id"):
-    group__head_name — nome do chefe (membro activo com papel HEAD). O título da coluna vem de
-    fieldsColumns, como nas outras: {"group__head_name": "Chefe do agregado"}.
+Colunas acrescentadas (quando a exportação inclui "group.id"); o título de cada uma vem de fieldsColumns,
+como nas outras, ex.: {"group__head_name": "Chefe do agregado", "group__nib": "NIB"}:
+    group__head_name — nome do chefe (membro activo com papel HEAD);
+    group__nib, group__pan, group__subconta — dados bancários do titular do agregado (membro activo
+        destinatário PRIMARY), os mesmos que o pagamento BISTP usa.
 """
 import logging
 
 logger = logging.getLogger(__name__)
 
 HEAD_NAME_COLUMN = 'group__head_name'
+BANK_COLUMNS = ('group__nib', 'group__pan', 'group__subconta')
 
 
 def patch_group_head_name(df):
@@ -37,11 +40,40 @@ def patch_group_head_name(df):
     return df
 
 
+def _text(value):
+    return str(value).strip() if value not in (None, '') else None
+
+
+def patch_group_bank_details(df):
+    if 'group__id' not in df.columns or BANK_COLUMNS[0] in df.columns:
+        return df
+
+    from individual.models import GroupIndividual
+
+    group_ids = [g for g in df['group__id'].dropna().unique()]
+    accounts = {}
+    for gi in (GroupIndividual.objects
+               .filter(group_id__in=group_ids, recipient_type=GroupIndividual.RecipientType.PRIMARY,
+                       is_deleted=False, individual__is_deleted=False)
+               .select_related('individual').order_by('date_created')):
+        json_ext = gi.individual.json_ext or {}
+        # NIB pela mesma ordem do StrategyBistpPayment no envio
+        nib = json_ext.get('NIB') or json_ext.get('nib') or getattr(gi.individual, 'nib', None)
+        accounts.setdefault(str(gi.group_id), (_text(nib), _text(json_ext.get('pan')),
+                                               _text(json_ext.get('subconta'))))
+
+    for position, column in enumerate(BANK_COLUMNS):
+        df[column] = df['group__id'].map(
+            lambda group_id: (accounts.get(str(group_id)) or (None,) * len(BANK_COLUMNS))[position])
+    return df
+
+
 def register_export_patches():
     try:
         from social_protection.schema import Query
     except ImportError:  # social_protection não instalado
         return
     patches = Query.export_patches.setdefault('group_beneficiary', [])
-    if patch_group_head_name not in patches:
-        patches.append(patch_group_head_name)
+    for patch in (patch_group_head_name, patch_group_bank_details):
+        if patch not in patches:
+            patches.append(patch)
