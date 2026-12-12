@@ -9,7 +9,8 @@ Colunas acrescentadas (quando a exportação inclui "group.id"); o título de ca
 como nas outras, ex.: {"group__head_name": "Chefe do agregado", "group__nib": "NIB"}:
     group__head_name — nome do chefe (membro activo com papel HEAD);
     group__nib, group__pan, group__subconta — dados bancários do titular do agregado (membro activo
-        destinatário PRIMARY), os mesmos que o pagamento BISTP usa.
+        destinatário PRIMARY), os mesmos que o pagamento BISTP usa;
+    group__localidade — localidade do agregado no CSU 2026 (o distrito é "group.location.name").
 """
 import logging
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 HEAD_NAME_COLUMN = 'group__head_name'
 BANK_COLUMNS = ('group__nib', 'group__pan', 'group__subconta')
+LOCALITY_COLUMN = 'group__localidade'
 
 
 def patch_group_head_name(df):
@@ -68,12 +70,31 @@ def patch_group_bank_details(df):
     return df
 
 
+def patch_group_locality(df):
+    if 'group__id' not in df.columns or LOCALITY_COLUMN in df.columns:
+        return df
+
+    from individual.models import Group
+    from payroll import csu2026
+
+    group_ids = [g for g in df['group__id'].dropna().unique()]
+    localities = {}
+    for group_id, json_ext in Group.objects.filter(id__in=group_ids).values_list('id', 'json_ext'):
+        json_ext = json_ext or {}
+        localities[str(group_id)] = csu2026.as_text(
+            json_ext.get(csu2026.DISPLAY_LOCALITY)
+            or (json_ext.get('csu2026_agregado') or {}).get('localidade')) or None
+
+    df[LOCALITY_COLUMN] = df['group__id'].map(lambda group_id: localities.get(str(group_id)))
+    return df
+
+
 def register_export_patches():
     try:
         from social_protection.schema import Query
     except ImportError:  # social_protection não instalado
         return
     patches = Query.export_patches.setdefault('group_beneficiary', [])
-    for patch in (patch_group_head_name, patch_group_bank_details):
+    for patch in (patch_group_head_name, patch_group_bank_details, patch_group_locality):
         if patch not in patches:
             patches.append(patch)

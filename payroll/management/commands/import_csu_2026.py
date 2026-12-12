@@ -422,7 +422,8 @@ class Command(BaseCommand):
         else:
             json_ext.pop(csu2026.PENDING_RELATION_KEY, None)
         csu2026.apply_display_fields(json_ext, first_name=member.first_name, last_name=member.last_name,
-                                     district=csu2026.district_name(location))
+                                     district=csu2026.district_name(location),
+                                     locality=csu2026.as_text(household.data.get('localidade')))
         individual.json_ext = json_ext
 
         individual._csu_changed = created or individual.is_dirty(check_relationship=True)

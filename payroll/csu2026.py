@@ -57,6 +57,7 @@ DISPLAY_NAME = 'nome'
 DISPLAY_NICKNAME = 'vulgo'
 DISPLAY_ID_NUMBER = 'num_doc_id'
 DISPLAY_DISTRICT = 'distrito'
+DISPLAY_LOCALITY = 'localidade'
 PMT_KEY = 'PMT'
 NICKNAME_ANSWER = 'E2'
 # Precisão do PMT no ficheiro (float de 32 bits)
@@ -216,9 +217,9 @@ def district_name(location):
     return location.name if location is not None else None
 
 
-def apply_display_fields(json_ext, *, first_name, last_name, district=None):
+def apply_display_fields(json_ext, *, first_name, last_name, district=None, locality=None):
     """
-    Grava no json_ext as chaves que os ecrãs do Ké-Nón lêem (nome, vulgo, identidade, distrito).
+    Grava no json_ext as chaves que os ecrãs do Ké-Nón lêem (nome, vulgo, identidade, distrito, localidade).
     Só se escreve o que existe: o vulgo vem da resposta E2 do CSU e a identidade é o número do BI.
     """
     json_ext[DISPLAY_NAME] = display_name(first_name, last_name)
@@ -231,6 +232,8 @@ def apply_display_fields(json_ext, *, first_name, last_name, district=None):
         json_ext[DISPLAY_ID_NUMBER] = bi
     if district:
         json_ext[DISPLAY_DISTRICT] = district
+    if locality:
+        json_ext[DISPLAY_LOCALITY] = locality
     return json_ext
 
 
