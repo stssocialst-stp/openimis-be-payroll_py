@@ -352,23 +352,130 @@ class CsvReconciliationService:
     def __init__(self, user: InteractiveUser):
         self.user = user
 
-    def download_reconciliation(self, payroll_id) -> BytesIO:
-        payroll = self._resolve_payroll(payroll_id)
+    @staticmethod
+    def _build_filename(payroll, ext='csv'):
+        import re
+        raw_name = (payroll.name or str(payroll.id)).strip()
+        slug = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_name).strip('_') or 'folha'
+        ref_date = getattr(payroll, 'payment_date', None) or getattr(payroll, 'date_created', None)
+        period = ref_date.strftime('%Y-%m') if ref_date else ''
+        if period and period not in slug:
+            return f"reconciliacao_{slug}_{period}.{ext}"
+        return f"reconciliacao_{slug}.{ext}"
+
+    @staticmethod
+    def _map_payment_status(status):
+        mapping = {
+            'RECONCILED': 'Efetivado',
+            'REJECTED': 'Rejeitado',
+            'APPROVE_FOR_PAYMENT': 'Pendente',
+            'ACCEPTED': 'Pendente',
+            'CREATED': 'Pendente',
+        }
+        return mapping.get(status, status or '')
+
+    @staticmethod
+    def _map_non_payment_reason(bc_json):
+        if not isinstance(bc_json, dict):
+            return ''
+        reason = bc_json.get('bistp_rejection_reason') or bc_json.get('bistp_skip_reason') or ''
+        friendly = {
+            'nib_ausente': 'NIB ausente',
+            'batch_falhou': 'Envio falhou',
+            'envio_falhou': 'Envio falhou',
+        }
+        return friendly.get(reason, str(reason).strip())
+
+    def _build_reconciliation_dataframe(self, payroll):
+        from individual.models import GroupIndividual
+        from payroll import csu2026
+
         bc_qs = self._get_benefit_consumption_qs(payroll)
-        # Retrieve the basic fields (including json_ext in the same query to avoid N+1)
+        # Retrieve the basic fields + individual/json_ext in a single query (no N+1)
         field_keys = list(PayrollConfig.csv_reconciliation_field_mapping.keys())
-        include_json_ext = 'json_ext' in field_keys
-        query_fields = field_keys if include_json_ext else [*field_keys, 'json_ext']
+        extra_query_fields = [
+            'json_ext', 'individual_id', 'individual__json_ext',
+            'status', 'receipt',
+        ]
+        query_fields = list(dict.fromkeys([*field_keys, *extra_query_fields]))
         records = list(bc_qs.values(*query_fields))
 
-        # Collect all extra_info keys to ensure all columns are present in the DataFrame
+        # Batch-load household (NIA, distrito, localidade) for all individuals in 1 query
+        ind_ids = list({r['individual_id'] for r in records if r.get('individual_id')})
+        households = {}
+        if ind_ids:
+            for gi in (
+                GroupIndividual.objects
+                .filter(individual_id__in=ind_ids, is_deleted=False, group__is_deleted=False)
+                .select_related('group', 'group__location')
+                .order_by('date_created')
+            ):
+                if gi.individual_id in households:
+                    continue
+                grp = gi.group
+                grp_json = grp.json_ext or {}
+                loc = csu2026.as_text(
+                    grp_json.get(csu2026.DISPLAY_LOCALITY)
+                    or (grp_json.get('csu2026_agregado') or {}).get('localidade')
+                ) or ''
+                distrito = grp.location.name if getattr(grp, 'location', None) else ''
+                households[gi.individual_id] = (grp.code or '', distrito, loc)
+
+        def _txt(val):
+            return str(val).strip() if val not in (None, '') else ''
+
         extra_info_keys = set()
-        extra_info_dicts = []  # To store extra_info dicts for each record
+        extra_info_dicts = []
+        enriched = {
+            'NIA': [],
+            'Distrito': [],
+            'Localidade': [],
+            'NIB': [],
+            'PAN': [],
+            'Subconta': [],
+            'Data efetiva do pagamento': [],
+            'Estado do pagamento': [],
+            'Motivo do não pagamento': [],
+            'Referência bancária': [],
+        }
+
+        keep_keys = set(field_keys)
         for record in records:
-            json_ext = record.get('json_ext') if include_json_ext else record.pop('json_ext', None)
-            extra_info = json_ext.get('extra_info', {}) if isinstance(json_ext, dict) else {}
+            bc_json = record.get('json_ext') if 'json_ext' in keep_keys else record.pop('json_ext', None)
+            ind_id = record.get('individual_id') if 'individual_id' in keep_keys else record.pop('individual_id', None)
+            ind_json = record.get('individual__json_ext') if 'individual__json_ext' in keep_keys else record.pop('individual__json_ext', None)
+            status_val = record.get('status') if 'status' in keep_keys else record.pop('status', None)
+            receipt_val = record.get('receipt') if 'receipt' in keep_keys else record.pop('receipt', None)
+
+            bc_json = bc_json if isinstance(bc_json, dict) else {}
+            ind_json = ind_json if isinstance(ind_json, dict) else {}
+
+            extra_info = bc_json.get('extra_info', {}) if isinstance(bc_json.get('extra_info'), dict) else {}
             extra_info_keys.update(extra_info.keys())
             extra_info_dicts.append(extra_info)
+
+            nia, distrito, localidade = households.get(ind_id, ('', '', ''))
+            if not nia:
+                nia = _txt(ind_json.get('agregado_id'))
+            if not distrito:
+                distrito = _txt(ind_json.get('distrito'))
+            if not localidade:
+                localidade = _txt(ind_json.get('localidade'))
+
+            nib = _txt(ind_json.get('NIB') or ind_json.get('nib') or bc_json.get('bistp_nib_number'))
+            pan = _txt(ind_json.get('pan'))
+            subconta = _txt(ind_json.get('subconta'))
+
+            enriched['NIA'].append(nia)
+            enriched['Distrito'].append(distrito)
+            enriched['Localidade'].append(localidade)
+            enriched['NIB'].append(nib)
+            enriched['PAN'].append(pan)
+            enriched['Subconta'].append(subconta)
+            enriched['Data efetiva do pagamento'].append(_txt(bc_json.get('bistp_processed_datetime')))
+            enriched['Estado do pagamento'].append(self._map_payment_status(status_val))
+            enriched['Motivo do não pagamento'].append(self._map_non_payment_reason(bc_json))
+            enriched['Referência bancária'].append(_txt(receipt_val))
 
         # Convert to DataFrame
         df = pd.DataFrame.from_records(records)
@@ -378,20 +485,55 @@ class CsvReconciliationService:
                 df[key] = None
 
         # Add paid extra field
-        df[PayrollConfig.csv_reconciliation_paid_extra_field] = df.apply(
-            lambda row: self._fill_paid_column(row), axis=1
-        )
+        if not df.empty:
+            df[PayrollConfig.csv_reconciliation_paid_extra_field] = df.apply(
+                lambda row: self._fill_paid_column(row), axis=1
+            )
+        else:
+            df[PayrollConfig.csv_reconciliation_paid_extra_field] = []
+
         df.rename(columns=PayrollConfig.csv_reconciliation_field_mapping, inplace=True)
+
+        # Add enriched columns
+        for col_name, values in enriched.items():
+            df[col_name] = values
 
         # Add extra_info fields at the end of the DataFrame
         for key in extra_info_keys:
             df[key] = [extra_info_dict.get(key, None) for extra_info_dict in extra_info_dicts]
 
+        return df
+
+    def download_reconciliation(self, payroll_id, file_format='csv'):
+        payroll = self._resolve_payroll(payroll_id)
+        df = self._build_reconciliation_dataframe(payroll)
         in_memory_file = BytesIO()
+
+        if (file_format or 'csv').lower() == 'xlsx':
+            import openpyxl
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = 'Reconciliacao'
+            headers = list(df.columns)
+            ws.append(headers)
+            text_cols = {'NIA', 'NIB', 'PAN', 'Subconta', 'Referência bancária', 'Receipt', 'Code'}
+            text_col_indices = {i + 1 for i, h in enumerate(headers) if h in text_cols}
+            for row_idx, row in enumerate(df.itertuples(index=False, name=None), start=2):
+                ws.append(list(row))
+                for col_idx in text_col_indices:
+                    cell = ws.cell(row=row_idx, column=col_idx)
+                    if cell.value is not None:
+                        cell.value = str(cell.value)
+                    cell.number_format = '@'
+            wb.save(in_memory_file)
+            in_memory_file.seek(0)
+            return in_memory_file, self._build_filename(payroll, 'xlsx')
+
         # BytesIO is duck-typed as a file object, so it can be passed to df.to_csv
         # noinspection PyTypeChecker
         df.to_csv(in_memory_file, index=False)
-        return in_memory_file
+        in_memory_file.seek(0)
+        return in_memory_file, self._build_filename(payroll, 'csv')
 
     def upload_reconciliation(self, payroll_id, file, upload):
         payroll = self._resolve_payroll(payroll_id)

@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from django.db import transaction
+from django.http import HttpResponse
 from rest_framework import views
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny
@@ -154,11 +155,16 @@ class CSVReconciliationAPIView(views.APIView):
             get_blank_bool = get_blank.lower() == 'true'
 
             if get_blank_bool:
+                file_format = (request.GET.get('format') or 'csv').lower()
                 service = CsvReconciliationService(request.user)
-                in_memory_file = service.download_reconciliation(payroll_id)
-                response = Response(headers={'Content-Disposition': f'attachment; filename="reconciliation.csv"'},
-                                    content_type='text/csv')
-                response.content = in_memory_file.getvalue()
+                in_memory_file, filename = service.download_reconciliation(payroll_id, file_format=file_format)
+                content_type = (
+                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    if file_format == 'xlsx'
+                    else 'text/csv; charset=utf-8'
+                )
+                response = HttpResponse(in_memory_file.getvalue(), content_type=content_type)
+                response['Content-Disposition'] = f'attachment; filename="{filename}"'
                 return response
             else:
                 file_name = request.GET.get('payroll_file_name')
