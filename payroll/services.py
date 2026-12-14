@@ -355,16 +355,18 @@ class CsvReconciliationService:
     def download_reconciliation(self, payroll_id) -> BytesIO:
         payroll = self._resolve_payroll(payroll_id)
         bc_qs = self._get_benefit_consumption_qs(payroll)
-        # Retrieve the basic fields
+        # Retrieve the basic fields (including json_ext in the same query to avoid N+1)
         field_keys = list(PayrollConfig.csv_reconciliation_field_mapping.keys())
-        records = list(bc_qs.values(*field_keys))
+        include_json_ext = 'json_ext' in field_keys
+        query_fields = field_keys if include_json_ext else [*field_keys, 'json_ext']
+        records = list(bc_qs.values(*query_fields))
 
         # Collect all extra_info keys to ensure all columns are present in the DataFrame
         extra_info_keys = set()
         extra_info_dicts = []  # To store extra_info dicts for each record
         for record in records:
-            bc = bc_qs.get(code=record['code'])
-            extra_info = bc.json_ext.get('extra_info', {}) if bc.json_ext else {}
+            json_ext = record.get('json_ext') if include_json_ext else record.pop('json_ext', None)
+            extra_info = json_ext.get('extra_info', {}) if isinstance(json_ext, dict) else {}
             extra_info_keys.update(extra_info.keys())
             extra_info_dicts.append(extra_info)
 
