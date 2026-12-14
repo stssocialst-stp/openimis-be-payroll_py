@@ -364,6 +364,18 @@ class CsvReconciliationService:
         return f"reconciliacao_{slug}.{ext}"
 
     @staticmethod
+    def _map_payroll_status(status):
+        mapping = {
+            'PENDING_APPROVAL': 'Pendente de aprovação',
+            'APPROVE_FOR_PAYMENT': 'Aprovada para pagamento',
+            'RECONCILED': 'Conciliada',
+            'REJECTED': 'Rejeitada',
+            'CLOSED': 'Encerrada',
+            'CREATED': 'Criada',
+        }
+        return mapping.get(status, status or '')
+
+    @staticmethod
     def _map_payment_status(status):
         mapping = {
             'RECONCILED': 'Efetivado',
@@ -494,6 +506,9 @@ class CsvReconciliationService:
             df[PayrollConfig.csv_reconciliation_paid_extra_field] = []
 
         df.rename(columns=PayrollConfig.csv_reconciliation_field_mapping, inplace=True)
+
+        if 'Payroll Status' in df.columns:
+            df['Payroll Status'] = df['Payroll Status'].map(self._map_payroll_status)
 
         # Add enriched columns
         for col_name, values in enriched.items():
