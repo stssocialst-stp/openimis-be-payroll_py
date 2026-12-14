@@ -509,6 +509,8 @@ class CsvReconciliationService:
 
         if 'Payroll Status' in df.columns:
             df['Payroll Status'] = df['Payroll Status'].map(self._map_payroll_status)
+        if 'Status' in df.columns:
+            df['Status'] = df['Status'].map(self._map_payment_status)
 
         # Add enriched columns
         for col_name, values in enriched.items():
@@ -603,13 +605,14 @@ class CsvReconciliationService:
             raise ValueError(_("Import file is empty"))
         if PayrollConfig.csv_reconciliation_errors_column in df.columns:
             raise ValueError(_("Column errors in csv."))
+        reconciled_values = (BenefitConsumptionStatus.RECONCILED, 'Efetivado')
         if 'Status' in df.columns:
-            if (df[PayrollConfig.csv_reconciliation_status_column] == BenefitConsumptionStatus.RECONCILED).all():
+            if df[PayrollConfig.csv_reconciliation_status_column].isin(reconciled_values).all():
                 raise ValueError(_("All of the Benefit Consumptions have been already reconciled."))
 
     def _fill_paid_column(self, row):
         if (PayrollConfig.csv_reconciliation_status_column in row
-                and row[PayrollConfig.csv_reconciliation_status_column] == BenefitConsumptionStatus.RECONCILED):
+                and row[PayrollConfig.csv_reconciliation_status_column] in (BenefitConsumptionStatus.RECONCILED, 'Efetivado')):
             return PayrollConfig.csv_reconciliation_paid_yes
         else:
             return None
