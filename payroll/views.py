@@ -148,6 +148,12 @@ def _resolve_send_callback_to_imis_args(request):
 class CSVReconciliationAPIView(views.APIView):
     permission_classes = [check_user_rights(PayrollConfig.gql_csv_reconciliation_create_perms, )]
 
+    def perform_content_negotiation(self, request, force=False):
+        if (request.GET.get('format') or '').lower() == 'xlsx':
+            renderer = self.get_renderers()[0]
+            return (renderer, renderer.media_type)
+        return super().perform_content_negotiation(request, force=force)
+
     def get(self, request):
         try:
             payroll_id = request.GET.get('payroll_id')
@@ -155,7 +161,7 @@ class CSVReconciliationAPIView(views.APIView):
             get_blank_bool = get_blank.lower() == 'true'
 
             if get_blank_bool:
-                file_format = (request.GET.get('format') or 'csv').lower()
+                file_format = (request.GET.get('file_format') or request.GET.get('format') or 'csv').lower()
                 service = CsvReconciliationService(request.user)
                 in_memory_file, filename = service.download_reconciliation(payroll_id, file_format=file_format)
                 content_type = (

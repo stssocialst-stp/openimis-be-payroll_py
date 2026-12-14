@@ -394,7 +394,7 @@ class CsvReconciliationService:
         # Retrieve the basic fields + individual/json_ext in a single query (no N+1)
         field_keys = list(PayrollConfig.csv_reconciliation_field_mapping.keys())
         extra_query_fields = [
-            'json_ext', 'individual_id', 'individual__json_ext',
+            'json_ext', 'individual_id', 'individual__json_ext', 'individual__nib',
             'status', 'receipt',
         ]
         query_fields = list(dict.fromkeys([*field_keys, *extra_query_fields]))
@@ -444,6 +444,7 @@ class CsvReconciliationService:
             bc_json = record.get('json_ext') if 'json_ext' in keep_keys else record.pop('json_ext', None)
             ind_id = record.get('individual_id') if 'individual_id' in keep_keys else record.pop('individual_id', None)
             ind_json = record.get('individual__json_ext') if 'individual__json_ext' in keep_keys else record.pop('individual__json_ext', None)
+            ind_nib = record.get('individual__nib') if 'individual__nib' in keep_keys else record.pop('individual__nib', None)
             status_val = record.get('status') if 'status' in keep_keys else record.pop('status', None)
             receipt_val = record.get('receipt') if 'receipt' in keep_keys else record.pop('receipt', None)
 
@@ -462,7 +463,7 @@ class CsvReconciliationService:
             if not localidade:
                 localidade = _txt(ind_json.get('localidade'))
 
-            nib = _txt(ind_json.get('NIB') or ind_json.get('nib') or bc_json.get('bistp_nib_number'))
+            nib = _txt(ind_json.get('NIB') or ind_json.get('nib') or ind_nib or bc_json.get('bistp_nib_number'))
             pan = _txt(ind_json.get('pan'))
             subconta = _txt(ind_json.get('subconta'))
 
